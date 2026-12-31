@@ -489,9 +489,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [drivePullResult, setDrivePullResult] = useState<DrivePullResult | null>(null);
   const [drivePullError, setDrivePullError] = useState<string | null>(null);
   const drivePullInFlightRef = useRef(false);
+  const manualSettingsSyncLockRef = useRef(false);
 
   const isPullingGoogleDrive = Boolean(pullingFromDrive || drivePullBusy);
   const executeDrivePull = onPullFromGoogleDrive ?? actions.pullFromGoogleDrive;
+
+  const handleSettingsSyncNow = async (providerId: StorageProviderId) => {
+    if (manualSettingsSyncLockRef.current || retryingByosSync || workspaceLocked) return;
+    manualSettingsSyncLockRef.current = true;
+    try {
+      if (onRetryByosSync) {
+        await onRetryByosSync();
+      } else {
+        await handleStorageAction(providerId, 'connect');
+      }
+    } finally {
+      manualSettingsSyncLockRef.current = false;
+    }
+  };
 
   const handleExecuteDrivePull = async (applyMode: 'preview' | 'apply') => {
     if (isDemoMode) {
@@ -1522,9 +1537,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         type="button"
                         disabled={workspaceLocked || busy || retryingByosSync || isPullingGoogleDrive}
                         data-testid={`connect-${provider.id}-btn`}
-                        onClick={() =>
-                          void (onRetryByosSync ? onRetryByosSync() : handleStorageAction(provider.id, 'connect'))
-                        }
+                        onClick={() => void handleSettingsSyncNow(provider.id)}
                         className="h-9 px-3.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         {retryingByosSync || busy ? 'Syncing...' : 'Sync Now'}
@@ -2630,26 +2643,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             {!isDemoMode &&
               (syncStatus === 'quota-exceeded' ||
+                Boolean(byosSyncPausedReason) ||
+                byosSyncPaused ||
                 (Boolean(workspace?.storageConnected) &&
                   activeStorageProvider !== 'none' &&
-                  (syncStatus === 'conflict' || syncStatus === 'read-only'))) && (
+                  (syncStatus === 'conflict' ||
+                    syncStatus === 'read-only' ||
+                    syncStatus === 'error' ||
+                    syncStatus === 'needs-reconnect'))) && (
                 <div
                   role="alert"
                   data-testid="settings-byos-error-banner"
                   className="p-3.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800/70 rounded-xl text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
                 >
-                  <span>
-                    {syncStatus === 'conflict'
-                      ? 'Another device or session updated your remote storage file first. Review the saved copies below or retry sync.'
-                      : syncStatus === 'read-only'
-                        ? 'Your selected folder or storage permission is read-only. Reconnect with write access.'
-                        : 'Your browser storage is running low. Connect your storage provider and synchronize your data before continuing to create more records.'}
+                  <span className="leading-relaxed">
+                    {byosSyncPausedReason ||
+                      (syncStatus === 'conflict'
+                        ? 'Another device or session updated your remote storage file first. Review the saved copies below or retry sync.'
+                        : syncStatus === 'read-only'
+                          ? 'Your selected folder or storage permission is read-only. Reconnect with write access.'
+                          : syncStatus === 'needs-reconnect'
+                            ? 'Google Drive authorization expired or was revoked. Please reconnect Google Drive.'
+                            : syncStatus === 'error'
+                              ? 'Google Drive synchronization encountered an issue. Your CRM data remains safely saved in PostgreSQL.'
+                              : 'Your browser storage is running low. Connect your storage provider and synchronize your data before continuing to create more records.')}
                   </span>
                   <button
                     type="button"
                     disabled={retryingByosSync}
                     onClick={() => void (onRetryByosSync ? onRetryByosSync() : actions.retryByosSync())}
-                    className="h-8 px-3 bg-amber-900 hover:bg-amber-800 dark:bg-amber-700 dark:hover:bg-amber-600 text-white font-semibold rounded-lg cursor-pointer"
+                    className="h-8 px-3 bg-amber-900 hover:bg-amber-800 dark:bg-amber-700 dark:hover:bg-amber-600 text-white font-semibold rounded-lg cursor-pointer shrink-0"
                   >
                     {retryingByosSync ? 'Retrying...' : 'Retry Sync'}
                   </button>

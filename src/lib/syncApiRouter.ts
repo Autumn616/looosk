@@ -2563,7 +2563,8 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
             s2Result.errorCode === 'MEMBER_FOLDER_NOT_PROVISIONED' ||
             s2Result.errorCode === 'DRIVE_IDENTITY_MISMATCH' ||
             s2Result.errorCode === 'DRIVE_IDENTITY_ROOT_MISSING' ||
-            s2Result.errorCode === 'DRIVE_FOLDER_REPAIR_REQUIRED'
+            s2Result.errorCode === 'DRIVE_FOLDER_REPAIR_REQUIRED' ||
+            s2Result.errorCode === 'DUPLICATE_DRIVE_FOLDERS_DETECTED'
           ) {
             res.status(409).json({ ok: false, stage: 2, archived: false, ...s2Result });
             return;
@@ -2683,7 +2684,8 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         result.errorCode === 'MEMBER_FOLDER_NOT_PROVISIONED' ||
         result.errorCode === 'DRIVE_IDENTITY_MISMATCH' ||
         result.errorCode === 'DRIVE_IDENTITY_ROOT_MISSING' ||
-        result.errorCode === 'DRIVE_FOLDER_REPAIR_REQUIRED'
+        result.errorCode === 'DRIVE_FOLDER_REPAIR_REQUIRED' ||
+        result.errorCode === 'DUPLICATE_DRIVE_FOLDERS_DETECTED'
       ) {
         res.status(409).json({ ok: false, ...result });
         return;

@@ -13223,8 +13223,10 @@ async function syncDodoProductPrices(params) {
           syncedCount += 1;
         } else {
           failedCount += 1;
+          const rawErrBody = await resp.text().catch(() => "");
+          const safeBody = rawErrBody ? redactSecretsForLog(rawErrBody).replaceAll(apiKey, "[REDACTED]").replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]").replace(/\s+/g, " ").trim().slice(0, 240) : "";
           logger.warn(
-            `[billing] Failed to sync product ${item.productId} (HTTP ${resp.status})`
+            `[billing] Failed to sync product ${item.productId} (HTTP ${resp.status})${safeBody ? `: ${safeBody}` : ""}`
           );
         }
       } catch (err) {
@@ -27894,7 +27896,8 @@ function createFullServerCloudByosTransport(params) {
       BYOS_FOLDER_CACHE_TTL_MS
     );
     const inFlightFolders = /* @__PURE__ */ new Map();
-    const registry = params.folderRegistry;
+    const isStage2Transport = Boolean(params.stage2RootFolderId || params.stage2DriveRepository);
+    const registry = isStage2Transport ? void 0 : params.folderRegistry;
     const findOrCreateFolder = async (name, parentId, nodeKey, createIfMissing = true) => {
       const key = `${parentId || "root"}/${name}`;
       const cached = folderIdCache.get(key);
@@ -28488,6 +28491,18 @@ ${content}\r
           resolvedCleanPath = found.cleanPath;
           if (!found.file?.id) return;
           targetId = found.file.id;
+        } else if (params.stage2DriveRepository && targetId) {
+          const registeredFile = await params.stage2DriveRepository.getDriveFileById(canonicalWorkspaceId, targetId).catch(() => null);
+          if (!registeredFile) {
+            const wsFiles = await params.stage2DriveRepository.listDriveFilesForWorkspace(canonicalWorkspaceId).catch(() => []);
+            if (wsFiles.length > 0) {
+              throw new ByosTransportError(
+                "workspace_mismatch",
+                "Refusing delete: Drive file ID is not registered to this workspace.",
+                { status: 403 }
+              );
+            }
+          }
         } else if (registry && targetId) {
           const entries = await registry.listCanonicalFileIds(canonicalWorkspaceId).catch(() => []);
           const belongsToWorkspace = entries.some((entry) => entry.fileId === targetId);
@@ -28770,7 +28785,6 @@ function createServerByosBroker(options) {
               provider,
               accessToken,
               fetchImpl,
-              folderRegistry,
               driveAccountEmail: stored.email,
               stage2RootFolderId: adminFolder.crmFolderId,
               stage2MemberRootFolderId: adminFolder.memberRootFolderId,
@@ -29787,8 +29801,12 @@ function createServerByosBroker(options) {
         return null;
       }
       const forbiddenStage2Ids = /* @__PURE__ */ new Set();
-      if (stage2Conn?.membersFolderId) forbiddenStage2Ids.add(stage2Conn.membersFolderId);
-      if (fsIdentity?.membersFolderId) forbiddenStage2Ids.add(fsIdentity.membersFolderId);
+      if (stage2Conn?.membersFolderId && stage2Conn.membersFolderId !== rootFolderId) {
+        forbiddenStage2Ids.add(stage2Conn.membersFolderId);
+      }
+      if (fsIdentity?.membersFolderId && fsIdentity.membersFolderId !== rootFolderId) {
+        forbiddenStage2Ids.add(fsIdentity.membersFolderId);
+      }
       for (const mf of stage2Members) {
         if (mf.memberRootFolderId) forbiddenStage2Ids.add(mf.memberRootFolderId);
         if (mf.crmFolderId) forbiddenStage2Ids.add(mf.crmFolderId);
@@ -37542,6 +37560,45 @@ function classifyCloudArchiveError(err) {
     retryDelayMs: 6e4
   };
 }
+function sanitizeRestoreCloudError(classified) {
+  switch (classified.code) {
+    case "auth_expired":
+      return {
+        code: "auth_expired",
+        message: "Google Drive authorization expired. CRM data loaded from PostgreSQL; reconnect Google Drive in Workspace Settings."
+      };
+    case "rate_limited":
+      return {
+        code: "rate_limited",
+        message: "Google Drive rate limit reached during recovery. CRM data loaded from PostgreSQL."
+      };
+    case "quota_exceeded":
+      return {
+        code: "quota_exceeded",
+        message: "Google Drive storage quota exceeded. CRM data loaded from PostgreSQL."
+      };
+    case "conflict":
+      return {
+        code: "conflict",
+        message: "Google Drive folder or manifest conflict detected during recovery. CRM data loaded from PostgreSQL."
+      };
+    case "workspace_mismatch":
+      return {
+        code: "workspace_mismatch",
+        message: "Google Drive archive metadata did not match this workspace. CRM data loaded from PostgreSQL."
+      };
+    case "corrupted":
+      return {
+        code: "corrupted",
+        message: "Google Drive archive verification failed. CRM data loaded from PostgreSQL."
+      };
+    default:
+      return {
+        code: classified.code || "cloud_archive_failed",
+        message: "Google Drive recovery could not be completed. CRM data loaded from PostgreSQL."
+      };
+  }
+}
 function createCloudArchiveEngine(options) {
   const nowMs = options.nowMs ?? (() => Date.now());
   const pollIntervalMs = Math.max(1e3, options.pollIntervalMs ?? 6e4);
@@ -38191,7 +38248,9 @@ function createCloudArchiveEngine(options) {
             pendingOperations: ops,
             pendingRecords: recs,
             openConflicts,
-            cloudError: null
+            cloudError: null,
+            degraded: false,
+            restoreStatus: "postgres_only"
           };
         }
         const wsHead = allWsRecs.filter((r) => r.module === "workspace" && !r.isDeleted).reduce(
@@ -38248,12 +38307,15 @@ function createCloudArchiveEngine(options) {
           pendingOperations: visibleOps2,
           pendingRecords: visiblePendingRecords2,
           openConflicts: visibleIncConflicts,
-          cloudError: null
+          cloudError: null,
+          degraded: false,
+          restoreStatus: "postgres_only"
         };
       }
       const timingReqId = globalSyncTimingRecorder.newRequestId();
       let legacySnapshot = null;
-      if (conn) {
+      const isStage2Ws = await options.syncHub.isStage2Workspace(params.workspaceId);
+      if (conn && !isStage2Ws) {
         try {
           manifest = await globalSyncTimingRecorder.measure(
             {
@@ -38294,7 +38356,7 @@ function createCloudArchiveEngine(options) {
           }
         } catch (err) {
           const classified = classifyCloudArchiveError(err);
-          cloudError = { code: classified.code, message: classified.message };
+          cloudError = sanitizeRestoreCloudError(classified);
           globalSyncTimingRecorder.record({
             requestId: timingReqId,
             workspaceId: params.workspaceId,
@@ -38371,6 +38433,8 @@ function createCloudArchiveEngine(options) {
         )
       ).filter((c) => c !== null);
       const callerIsAdmin = Boolean(params.caller.isMaster) || params.caller.role === "master_admin" || params.caller.role === "company_admin";
+      const degraded = Boolean(cloudError);
+      const restoreStatus = cloudError ? "postgres_only_degraded" : verifiedDoc || legacySnapshot ? "verified_drive" : "postgres_only";
       return {
         mode: "full_reconcile",
         workspaceId: params.workspaceId,
@@ -38382,7 +38446,9 @@ function createCloudArchiveEngine(options) {
         pendingOperations: visibleOps,
         pendingRecords: visiblePendingRecords,
         openConflicts: visibleFullConflicts,
-        cloudError
+        cloudError,
+        degraded,
+        restoreStatus
       };
     },
     async loadVerifiedStage1RecoverySnapshot(workspaceId) {
@@ -39941,6 +40007,17 @@ function createStage2DriveSyncEngine(options) {
   const localLocks = /* @__PURE__ */ new Map();
   let pollerTimer = null;
   let runningCycle = false;
+  let lastCycleStartedAt = null;
+  let lastCycleSucceededAt = null;
+  let lastCycleFailedAt = null;
+  let lastCycleErrorCode = null;
+  const sanitizeCycleErrorCode = (raw) => {
+    const candidate = String(raw ?? "").trim().toUpperCase().replace(/[^A-Z0-9_:-]/g, "_");
+    if (candidate && /^[A-Z0-9_:-]{1,64}$/.test(candidate)) {
+      return candidate;
+    }
+    return "CYCLE_ERROR";
+  };
   const withWorkspaceLock = async (workspaceId, fn) => {
     const redisKey = `veylo:stage2_sync:${workspaceId}`;
     const pgKey = `stage2_sync:${workspaceId}`;
@@ -42443,16 +42520,46 @@ Content-Type: ${params.contentType}\r
         errors: pull.errors
       };
     },
+    getSchedulerTelemetry() {
+      return {
+        schedulerActive: pollerTimer !== null,
+        runningCycle,
+        pollIntervalMs,
+        lastCycleStartedAt,
+        lastCycleSucceededAt,
+        lastCycleFailedAt,
+        lastCycleErrorCode
+      };
+    },
     async runPendingSyncCycle() {
       if (runningCycle) return [];
       runningCycle = true;
+      lastCycleStartedAt = new Date(nowMs()).toISOString();
       try {
         const wsIds = await this.listWorkspacesWithPendingDriveSync(20);
         const results = [];
         for (const wsId of wsIds) {
           results.push(await this.syncWorkspaceNow({ workspaceId: wsId }));
         }
+        const firstFailure = results.find(
+          (r) => Boolean(r.errorCode) || r.failedCollections.length > 0
+        );
+        const finishedAt = new Date(nowMs()).toISOString();
+        if (firstFailure) {
+          lastCycleFailedAt = finishedAt;
+          lastCycleErrorCode = sanitizeCycleErrorCode(
+            firstFailure.errorCode || "COLLECTION_SYNC_FAILED"
+          );
+        } else {
+          lastCycleSucceededAt = finishedAt;
+          lastCycleErrorCode = null;
+        }
         return results;
+      } catch (err) {
+        lastCycleFailedAt = new Date(nowMs()).toISOString();
+        const errCode = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : "CYCLE_ERROR";
+        lastCycleErrorCode = sanitizeCycleErrorCode(errCode);
+        throw err;
       } finally {
         runningCycle = false;
       }
@@ -42471,6 +42578,7 @@ Content-Type: ${params.contentType}\r
       }
     },
     nudgeWorkspaceSync(workspaceId) {
+      if (!pollerTimer) return;
       const targetId = String(workspaceId || "").trim();
       if (!targetId) return;
       const timer = setTimeout(() => {
@@ -42908,7 +43016,11 @@ function createSyncApiRouter(deps) {
       return;
     }
     try {
-      const summary = await deps.syncHub.getWorkspaceStatusSummary(workspaceId);
+      const [summary, stage2Status] = await Promise.all([
+        deps.syncHub.getWorkspaceStatusSummary(workspaceId),
+        deps.stage2DriveSyncEngine ? deps.stage2DriveSyncEngine.getDriveSyncStatus(workspaceId).catch(() => null) : Promise.resolve(null)
+      ]);
+      const scheduler = deps.stage2DriveSyncEngine ? deps.stage2DriveSyncEngine.getSchedulerTelemetry() : null;
       res.json({
         ok: true,
         postgresConfigured: deps.postgresConfigured,
@@ -42919,6 +43031,23 @@ function createSyncApiRouter(deps) {
         archivalStatus: summary.state.archivalStatus,
         lastVerifiedAt: summary.state.lastVerifiedAt,
         lastError: summary.state.lastError,
+        ...stage2Status ? {
+          stage2Drive: {
+            driveConnectionStatus: stage2Status.driveConnectionStatus,
+            driveSyncStatus: stage2Status.driveSyncStatus,
+            driveReconnectRequired: stage2Status.driveReconnectRequired,
+            lastAcceptedSeqNo: stage2Status.lastAcceptedSeqNo,
+            lastSyncedSeqNo: stage2Status.lastSyncedSeqNo,
+            pendingOpsCount: stage2Status.pendingOpsCount,
+            failedOpsCount: stage2Status.failedOpsCount,
+            syncedOpsCount: stage2Status.syncedOpsCount,
+            lastVerifiedDriveSaveAt: stage2Status.lastVerifiedDriveSaveAt,
+            nextRetryAt: stage2Status.nextRetryAt,
+            lastError: stage2Status.lastError,
+            parquetCodec: stage2Status.parquetCodec
+          }
+        } : {},
+        scheduler,
         recentTimings: globalSyncTimingRecorder.getRecentForWorkspace(workspaceId, 50)
       });
     } catch (err) {
@@ -44110,17 +44239,21 @@ function createSyncApiRouter(deps) {
         }
         restored = await promise;
       }
+      const restoredObj = restored && typeof restored === "object" ? restored : {};
+      const restoredCloudError = restoredObj.cloudError && typeof restoredObj.cloudError === "object" && "code" in restoredObj.cloudError ? restoredObj.cloudError : null;
+      const isDegraded = Boolean(restoredObj.degraded || restoredCloudError);
       globalSyncTimingRecorder.record({
         requestId: restoreReqId,
         workspaceId,
         stage: "workspace_readiness",
         durationMs: 0,
-        outcome: "ok",
-        errorCode: null
+        outcome: isDegraded ? "error" : "ok",
+        errorCode: restoredCloudError ? restoredCloudError.code : null
       });
       res.json({
         ok: true,
-        ...restored
+        ...restoredObj,
+        degraded: isDegraded
       });
     } catch (err) {
       handleSyncRouteError(res, err, "Unable to restore workspace data.");
@@ -44489,7 +44622,8 @@ function createSyncApiRouter(deps) {
       );
       res.json({
         ok: true,
-        ...status
+        ...status,
+        ...isAdmin ? { scheduler: deps.stage2DriveSyncEngine.getSchedulerTelemetry() } : {}
       });
     } catch (err) {
       handleSyncRouteError(res, err, "Unable to read Google Drive synchronization status.");

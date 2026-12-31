@@ -2773,9 +2773,15 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
       }
 
       // Never allow Stage 1 recovery to target any Stage 2 Members / Admin_UID / Staff_UID / CRM folder.
+      // In the flat direct-child hierarchy, membersFolderId intentionally equals rootFolderId (the shared root),
+      // so only forbid membersFolderId when it is a dedicated subfolder distinct from rootFolderId.
       const forbiddenStage2Ids = new Set<string>();
-      if (stage2Conn?.membersFolderId) forbiddenStage2Ids.add(stage2Conn.membersFolderId);
-      if (fsIdentity?.membersFolderId) forbiddenStage2Ids.add(fsIdentity.membersFolderId);
+      if (stage2Conn?.membersFolderId && stage2Conn.membersFolderId !== rootFolderId) {
+        forbiddenStage2Ids.add(stage2Conn.membersFolderId);
+      }
+      if (fsIdentity?.membersFolderId && fsIdentity.membersFolderId !== rootFolderId) {
+        forbiddenStage2Ids.add(fsIdentity.membersFolderId);
+      }
       for (const mf of stage2Members) {
         if (mf.memberRootFolderId) forbiddenStage2Ids.add(mf.memberRootFolderId);
         if (mf.crmFolderId) forbiddenStage2Ids.add(mf.crmFolderId);

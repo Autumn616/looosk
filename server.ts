@@ -14977,13 +14977,31 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
     try {
       const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+      const body = (req.body || {}) as {
+        repair?: unknown;
+        targetUserId?: unknown;
+        collections?: unknown;
+      };
       const result = await stage2Provisioner.reconcileWorkspaceFolders({
         workspaceId,
         accessToken: tokenCtx.accessToken,
+        repair: Boolean(body.repair),
+        targetUserId:
+          typeof body.targetUserId === 'string' && body.targetUserId.trim()
+            ? body.targetUserId.trim()
+            : undefined,
+        collections: Array.isArray(body.collections)
+          ? body.collections.map((c) => String(c || '').trim()).filter(Boolean)
+          : undefined,
       });
       res.json({ ...result });
     } catch (err) {
-      if (err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError || err instanceof DriveFolderRepairError) {
+      if (
+        err instanceof WorkspaceDriveAccessError ||
+        err instanceof ByosBrokerError ||
+        err instanceof DriveFolderRepairError ||
+        err instanceof DriveIdentityError
+      ) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
@@ -15032,13 +15050,26 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         workspaceId,
         accessToken: tokenCtx.accessToken,
       });
+      const repairResult = await stage2Provisioner.repairWorkspaceFolders({
+        workspaceId,
+        accessToken: tokenCtx.accessToken,
+        includeAllMembers: true,
+      });
       res.status(200).json({
-        ok: true,
+        ok: repairResult.ok,
         ...provisioned,
         pendingMembers,
+        repairedFolders: repairResult.repairedFolders,
+        inaccessibleFiles: repairResult.inaccessibleFiles,
+        failedFolders: repairResult.failedFolders,
       });
     } catch (err) {
-      if (err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError || err instanceof DriveFolderRepairError) {
+      if (
+        err instanceof WorkspaceDriveAccessError ||
+        err instanceof ByosBrokerError ||
+        err instanceof DriveFolderRepairError ||
+        err instanceof DriveIdentityError
+      ) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }

@@ -1817,6 +1817,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const [byosSyncPaused, setByosSyncPaused] = useState(false);
   const [byosSyncPausedReason, setByosSyncPausedReason] = useState<string | null>(null);
   const [retryingByosSync, setRetryingByosSync] = useState(false);
+  const retryingByosSyncInFlightRef = useRef<Promise<void> | null>(null);
   const [pullingFromDrive, setPullingFromDrive] = useState(false);
   const [conflictCopies, setConflictCopies] = useState<ConflictCopyRecord[]>([]);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
@@ -11660,107 +11661,163 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       throw new Error('Only Company Admins can retry primary storage sync.');
     }
     if (activeStorageProvider === 'none') return;
-    setRetryingByosSync(true);
-    try {
-      if (activeStorageProvider === 'google-drive' && activeWorkspaceId) {
-        const headers = await getAuthRequestHeaders({
-          'X-Workspace-Id': activeWorkspaceId,
-          'Content-Type': 'application/json',
-        });
-        const retryResp = await fetch(
-          `/api/byos/${encodeURIComponent(activeWorkspaceId)}/drive/provision-retry`,
-          { method: 'POST', headers }
-        );
-        const retryData = (await retryResp.json().catch(() => ({}))) as {
-          ok?: boolean;
-          error?: string;
-          code?: string;
-        };
-        if (!retryResp.ok || !retryData.ok) {
-          throw new Error(
-            retryData.error ||
-              (retryData.code === 'DRIVE_RECONNECT_REQUIRED'
-                ? 'Google Drive authorization expired. Please reconnect Google Drive.'
-                : 'Unable to verify or provision workspace Google Drive folders.')
-          );
-        }
-        setServerBrokerStatus({ connected: true, provider: 'google-drive' });
-        const syncResp = await fetch(
-          `/api/workspaces/${encodeURIComponent(activeWorkspaceId)}/sync/drive-sync-now`,
-          {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ force: true }),
+    if (retryingByosSyncInFlightRef.current) {
+      return retryingByosSyncInFlightRef.current;
+    }
+
+    const run = async (): Promise<void> => {
+      setRetryingByosSync(true);
+      try {
+        if (activeStorageProvider === 'google-drive' && activeWorkspaceId) {
+          const headers = await getAuthRequestHeaders({
+            'X-Workspace-Id': activeWorkspaceId,
+            'Content-Type': 'application/json',
+          });
+
+          const retryController = new AbortController();
+          const retryTimer = setTimeout(() => retryController.abort(), 45_000);
+          let retryResp: Response;
+          try {
+            retryResp = await fetch(
+              `/api/byos/${encodeURIComponent(activeWorkspaceId)}/drive/provision-retry`,
+              { method: 'POST', headers, signal: retryController.signal }
+            );
+          } catch (retryFetchErr) {
+            if (
+              (retryFetchErr instanceof Error && retryFetchErr.name === 'AbortError') ||
+              retryController.signal.aborted
+            ) {
+              throw new Error(
+                'Google Drive folder recovery timed out. Changes remain safely saved in PostgreSQL. Retry when ready.'
+              );
+            }
+            throw retryFetchErr;
+          } finally {
+            clearTimeout(retryTimer);
           }
-        );
-        if (syncResp.status === 503) {
-          throw new Error(
-            'Stage 2 Google Drive synchronization service is currently unavailable. Changes remain safely saved in PostgreSQL.'
-          );
+
+          const retryData = (await retryResp.json().catch(() => ({}))) as {
+            ok?: boolean;
+            error?: string;
+            code?: string;
+            failedFolders?: Array<{ folderName?: string; error?: string }>;
+          };
+          if (!retryResp.ok || !retryData.ok) {
+            const firstFail = retryData.failedFolders?.[0]?.error;
+            throw new Error(
+              firstFail ||
+                retryData.error ||
+                (retryData.code === 'DRIVE_RECONNECT_REQUIRED'
+                  ? 'Google Drive authorization expired. Please reconnect Google Drive.'
+                  : 'Unable to verify or provision workspace Google Drive folders.')
+            );
+          }
+          setServerBrokerStatus({ connected: true, provider: 'google-drive' });
+
+          const syncController = new AbortController();
+          const syncTimer = setTimeout(() => syncController.abort(), 45_000);
+          let syncResp: Response;
+          try {
+            syncResp = await fetch(
+              `/api/workspaces/${encodeURIComponent(activeWorkspaceId)}/sync/drive-sync-now`,
+              {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ force: true }),
+                signal: syncController.signal,
+              }
+            );
+          } catch (syncFetchErr) {
+            if (
+              (syncFetchErr instanceof Error && syncFetchErr.name === 'AbortError') ||
+              syncController.signal.aborted
+            ) {
+              throw new Error(
+                'Google Drive sync timed out. Changes remain safely saved in PostgreSQL. Retry when ready.'
+              );
+            }
+            throw syncFetchErr;
+          } finally {
+            clearTimeout(syncTimer);
+          }
+
+          if (syncResp.status === 503) {
+            throw new Error(
+              'Stage 2 Google Drive synchronization service is currently unavailable. Changes remain safely saved in PostgreSQL.'
+            );
+          }
+          const syncData = (await syncResp.json().catch(() => ({}))) as {
+            ok?: boolean;
+            synced?: boolean;
+            errorCode?: string;
+            errorMessage?: string;
+            error?: string;
+            reconnectRequired?: boolean;
+            failedCollections?: Array<{ collection?: string; error?: string }>;
+            repairedFolders?: Array<{ folderName?: string; collection?: string }>;
+          };
+          if (!syncResp.ok || syncData.ok === false || syncData.synced === false) {
+            const firstFailure = syncData.failedCollections?.[0]?.error;
+            const detail =
+              firstFailure ||
+              syncData.errorMessage ||
+              syncData.error ||
+              (syncData.reconnectRequired || syncData.errorCode === 'DRIVE_RECONNECT_REQUIRED'
+                ? 'Google Drive authorization expired. Please reconnect Google Drive.'
+                : syncData.errorCode === 'SYNC_IN_PROGRESS'
+                  ? 'Another Google Drive sync is already running. Please wait a moment.'
+                  : syncData.errorCode === 'DUPLICATE_DRIVE_FOLDERS_DETECTED'
+                    ? 'Duplicate Google Drive folders detected. Please resolve duplicates in Google Drive before retrying.'
+                    : 'Google Drive sync could not be verified. Changes remain safely saved in PostgreSQL.');
+            throw new Error(detail);
+          }
+          byosSyncPausedRef.current = false;
+          setByosSyncPaused(false);
+          setByosSyncPausedReason(null);
+          setSyncStatus('saved');
+          await syncControllerRef.current?.refreshStatus().catch(() => undefined);
+          return;
         }
-        const syncData = (await syncResp.json().catch(() => ({}))) as {
-          ok?: boolean;
-          synced?: boolean;
-          errorCode?: string;
-          errorMessage?: string;
-          error?: string;
-          reconnectRequired?: boolean;
-          failedCollections?: Array<{ collection?: string; error?: string }>;
-        };
-        if (!syncResp.ok || syncData.ok === false || syncData.synced === false) {
-          const firstFailure = syncData.failedCollections?.[0]?.error;
-          const detail =
-            firstFailure ||
-            syncData.errorMessage ||
-            syncData.error ||
-            (syncData.reconnectRequired || syncData.errorCode === 'DRIVE_RECONNECT_REQUIRED'
-              ? 'Google Drive authorization expired. Please reconnect Google Drive.'
-              : syncData.errorCode === 'SYNC_IN_PROGRESS'
-                ? 'Another Google Drive sync is already running. Please wait a moment.'
-                : 'Google Drive sync could not be verified. Changes remain safely saved in PostgreSQL.');
-          throw new Error(detail);
+
+        const provider =
+          storageProviderRef.current?.id === activeStorageProvider
+            ? storageProviderRef.current
+            : makePartitionedProvider(activeStorageProvider);
+        storageProviderRef.current = provider;
+        if (!provider.isConnected()) {
+          await provider.connect();
         }
         byosSyncPausedRef.current = false;
         setByosSyncPaused(false);
         setByosSyncPausedReason(null);
-        setSyncStatus('saved');
-        await syncControllerRef.current?.refreshStatus().catch(() => undefined);
-        return;
-      }
+        autoSyncRef.current?.setPaused(false);
 
-      const provider =
-        storageProviderRef.current?.id === activeStorageProvider
-          ? storageProviderRef.current
-          : makePartitionedProvider(activeStorageProvider);
-      storageProviderRef.current = provider;
-      if (!provider.isConnected()) {
-        await provider.connect();
+        const result = await runResumableByosMigration({
+          workspaceKey,
+          provider,
+          localSnapshot: buildSnapshotPure(),
+          onPhaseChange: (state) => {
+            setMigrationState(state);
+          },
+        });
+        await handleMigrationOutcome(result);
+      } catch (err) {
+        const reason =
+          err instanceof Error ? err.message : 'Unable to reach Google Drive workspace folder.';
+        byosSyncPausedRef.current = true;
+        setByosSyncPaused(true);
+        setByosSyncPausedReason(reason);
+        autoSyncRef.current?.setPaused(true);
+        setSyncStatus(mapByosErrorToSyncStatus(err));
+      } finally {
+        setRetryingByosSync(false);
+        retryingByosSyncInFlightRef.current = null;
       }
-      byosSyncPausedRef.current = false;
-      setByosSyncPaused(false);
-      setByosSyncPausedReason(null);
-      autoSyncRef.current?.setPaused(false);
+    };
 
-      const result = await runResumableByosMigration({
-        workspaceKey,
-        provider,
-        localSnapshot: buildSnapshotPure(),
-        onPhaseChange: (state) => {
-          setMigrationState(state);
-        },
-      });
-      await handleMigrationOutcome(result);
-    } catch (err) {
-      const reason =
-        err instanceof Error ? err.message : 'Unable to reach Google Drive workspace folder.';
-      byosSyncPausedRef.current = true;
-      setByosSyncPaused(true);
-      setByosSyncPausedReason(reason);
-      autoSyncRef.current?.setPaused(true);
-      setSyncStatus(mapByosErrorToSyncStatus(err));
-    } finally {
-      setRetryingByosSync(false);
-    }
+    const p = run();
+    retryingByosSyncInFlightRef.current = p;
+    return p;
   }, [
     accessContext,
     activeStorageProvider,

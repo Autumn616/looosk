@@ -697,6 +697,48 @@ describe('Stage 2 Complete Google Drive BYOS Sync (PGlite + Mock Drive + Express
     expect(colAfter?.latestSnapshotVersion).toBe(2);
     expect(colAfter?.previousSnapshots).toHaveLength(1);
     expect(colAfter?.previousSnapshots[0]?.filename).toBe('contacts_part_0001.parquet');
+
+    // Perform delete -> v3 Parquet preserves tombstone (is_deleted=true, deleted_at set) & JSONL records delete op
+    const delResp = await request(app1)
+      .post(`/api/workspaces/${WS_A}/sync/operations`)
+      .set('Authorization', 'Bearer admin_a')
+      .send({
+        operationId: 'op_delete_1',
+        module: 'contacts',
+        recordId: 'cnt_outage_1',
+        opType: 'delete',
+        baseRevision: 2,
+        payload: { id: 'cnt_outage_1', ownerId: ADMIN_UID },
+      });
+    expect(delResp.status).toBe(200);
+
+    const postDeleteSync = await engine2.syncWorkspaceNow({ workspaceId: WS_A, force: true });
+    expect(postDeleteSync.synced).toBe(true);
+
+    const colAfterDelete = await repo.getCollectionSync(WS_A, ADMIN_UID, 'contacts');
+    expect(colAfterDelete?.latestSnapshotVersion).toBe(3);
+    expect(colAfterDelete?.latestSnapshotFilename).toBe('contacts_part_0003.parquet');
+    expect(colAfterDelete?.previousSnapshots).toHaveLength(2);
+
+    const pqV3 = mockDrive.files.get(colAfterDelete!.latestSnapshotFileId!);
+    expect(pqV3).toBeDefined();
+    const decodedV3 = readParquetTable(pqV3!.bytes);
+    expect(decodedV3.rows).toHaveLength(1);
+    expect(decodedV3.rows[0]?.record_id).toBe('cnt_outage_1');
+    expect(decodedV3.rows[0]?.is_deleted).toBe(true);
+    expect(decodedV3.rows[0]?.deleted_at).toBeTruthy();
+
+    const v3JournalOps = mockDrive.files
+      .get(colAfterDelete!.journalFileId!)!
+      .bytes.toString('utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { operationId: string; opType: string });
+    expect(v3JournalOps.map((e) => e.opType)).toEqual(['create', 'update', 'delete']);
+
+    const pgAfterDelete = await syncHub.getRecordByKey(WS_A, 'contacts', 'cnt_outage_1');
+    expect(pgAfterDelete).not.toBeNull();
+    expect(pgAfterDelete?.isDeleted).toBe(true);
   });
 
   it('enforces Staff isolation, revoked/cross-workspace denials, Admin-only reconcile, and mismatched appProperties fail-closed', async () => {

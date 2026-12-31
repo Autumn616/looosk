@@ -1121,4 +1121,30 @@ export class WorkspaceDriveRepository {
     );
     return mapCollectionSyncRow(res.rows[0]);
   }
+
+  async updateCollectionSyncFolderIds(input: {
+    workspaceId: string;
+    ownerUid: string;
+    collectionName: string;
+    collectionFolderId: string;
+    snapshotsFolderId?: string | null;
+    journalFolderId?: string | null;
+  }): Promise<WorkspaceDriveCollectionSyncRecord | null> {
+    const wsId = assertNonEmptyId(input.workspaceId, 'workspaceId');
+    const uid = assertNonEmptyId(input.ownerUid, 'ownerUid');
+    const col = assertNonEmptyId(input.collectionName, 'collectionName');
+    const colFolderId = assertNonEmptyId(input.collectionFolderId, 'collectionFolderId');
+
+    const res = await this.executor.query<Record<string, unknown>>(
+      `UPDATE workspace_drive_collection_sync
+       SET collection_folder_id = $4,
+           snapshots_folder_id = COALESCE($5, snapshots_folder_id),
+           journal_folder_id = COALESCE($6, journal_folder_id),
+           updated_at = NOW()
+       WHERE workspace_id = $1 AND owner_uid = $2 AND collection_name = $3
+       RETURNING *`,
+      [wsId, uid, col, colFolderId, input.snapshotsFolderId ?? null, input.journalFolderId ?? null]
+    );
+    return res.rows[0] ? mapCollectionSyncRow(res.rows[0]) : null;
+  }
 }

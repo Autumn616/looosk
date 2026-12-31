@@ -304,6 +304,7 @@ export interface WorkspaceSyncControllerOptions {
   onSessionInvalidated?: (reason: string) => void;
   fetchImpl?: typeof fetch;
   isBrowserOnline?: () => boolean;
+  manualSyncTimeoutMs?: number;
 }
 
 export class WorkspaceSyncController {
@@ -372,11 +373,14 @@ export class WorkspaceSyncController {
   private activeRestoreAbort: AbortController | null = null;
   private readonly maxRestoreRetries = 6;
   private restoreExhausted = false;
+  private readonly manualSyncTimeoutMs: number;
+  private archiveInFlightPromise: Promise<{ ok: boolean; message?: string }> | null = null;
 
   constructor(opts: WorkspaceSyncControllerOptions) {
     this.opts = opts;
     this.storageProvider = opts.storageProvider;
     this.fetchImpl = opts.fetchImpl ?? fetch.bind(globalThis);
+    this.manualSyncTimeoutMs = Math.max(10, opts.manualSyncTimeoutMs ?? 45_000);
     this.directMode = opts.directPostgresMode ?? !opts.sqliteStore;
     this.coordinator = createOnlineSaveCoordinator<Record<string, unknown>>({
       submitToPostgres: (draft) => this.submitDirectDraftToPostgres(draft),
@@ -2300,82 +2304,133 @@ export class WorkspaceSyncController {
   }
 
   async triggerArchiveNow(): Promise<{ ok: boolean; message?: string }> {
-    const headers = await this.opts.getAuthHeaders();
-    if (!headers.Authorization) {
-      return { ok: false, message: 'Sign in required.' };
+    if (this.archiveInFlightPromise) {
+      return this.archiveInFlightPromise;
     }
-    this.archivalStatus = 'archiving';
-    this.emitUiState(await this.getCurrentPendingOutboxCount());
 
-    try {
-      const resp = await this.fetchImpl(
-        `/api/workspaces/${encodeURIComponent(this.opts.workspaceId)}/sync/archive-now`,
-        {
-          method: 'POST',
-          headers: {
-            ...headers,
-            'Content-Type': 'application/json',
-          },
-          body: '{}',
-        }
-      );
-      const data = (await resp.json().catch(() => ({}))) as {
-        archived?: boolean;
-        stage?: number;
-        synced?: boolean;
-        syncedOpsCount?: number;
-        filesUploaded?: Array<{ path?: string }>;
-        errorMessage?: string;
-        error?: string;
-        reason?: string;
-        errorCode?: string;
-        reconnectRequired?: boolean;
-      };
-      await this.refreshStatus();
-      const isStage2Verified = data.stage === 2 && data.synced === true;
-      if (resp.ok && isStage2Verified) {
-        const count = Number(data.syncedOpsCount ?? 0);
-        const uploaded = Array.isArray(data.filesUploaded) ? data.filesUploaded.length : 0;
-        if (count === 0 && uploaded === 0) {
-          return { ok: true, message: 'All workspace data is already synced and verified in Google Drive.' };
-        }
-        return {
-          ok: true,
-          message: `Verified Stage 2 Google Drive sync complete (${uploaded} file${uploaded === 1 ? '' : 's'} verified).`,
-        };
+    const run = async (): Promise<{ ok: boolean; message?: string }> => {
+      const headers = await this.opts.getAuthHeaders();
+      if (!headers.Authorization) {
+        return { ok: false, message: 'Sign in required.' };
       }
-      if (!resp.ok || !data.archived) {
-        if (resp.ok && data.reason === 'nothing_to_archive') {
-          if (
-            this.lastVerifiedSeqWatermark > 0 &&
-            this.lastAcceptedSeqNo <= this.lastVerifiedSeqWatermark
-          ) {
-            return { ok: true, message: 'All workspace data is already backed up to Google Drive.' };
+      this.archivalStatus = 'archiving';
+      this.emitUiState(await this.getCurrentPendingOutboxCount());
+
+      const controller = new AbortController();
+      const timeoutHandle = setTimeout(() => {
+        controller.abort();
+      }, this.manualSyncTimeoutMs);
+
+      try {
+        const resp = await this.fetchImpl(
+          `/api/workspaces/${encodeURIComponent(this.opts.workspaceId)}/sync/archive-now`,
+          {
+            method: 'POST',
+            headers: {
+              ...headers,
+              'Content-Type': 'application/json',
+            },
+            body: '{}',
+            signal: controller.signal,
+          }
+        );
+        const data = (await resp.json().catch(() => ({}))) as {
+          archived?: boolean;
+          stage?: number;
+          synced?: boolean;
+          syncedOpsCount?: number;
+          filesUploaded?: Array<{ path?: string }>;
+          repairedFolders?: Array<{ folderName?: string; collection?: string }>;
+          inaccessibleFiles?: Array<{ filename?: string; reason?: string }>;
+          errorMessage?: string;
+          error?: string;
+          reason?: string;
+          errorCode?: string;
+          reconnectRequired?: boolean;
+        };
+        await this.refreshStatus().catch(() => undefined);
+        const isStage2Verified = data.stage === 2 && data.synced === true;
+        if (resp.ok && isStage2Verified) {
+          const count = Number(data.syncedOpsCount ?? 0);
+          const uploaded = Array.isArray(data.filesUploaded) ? data.filesUploaded.length : 0;
+          const repairedNames = Array.isArray(data.repairedFolders)
+            ? data.repairedFolders
+                .map((r) => r.folderName || r.collection)
+                .filter((v): v is string => Boolean(v))
+            : [];
+          if (repairedNames.length > 0) {
+            const repairedLabel = Array.from(new Set(repairedNames)).join(', ');
+            return {
+              ok: true,
+              message: `${repairedLabel} folder restored. Synchronization complete (${uploaded} file${uploaded === 1 ? '' : 's'} verified).`,
+            };
+          }
+          if (count === 0 && uploaded === 0) {
+            return { ok: true, message: 'All workspace data is already synced and verified in Google Drive.' };
           }
           return {
-            ok: false,
-            message: 'No pending changes to archive yet, and no verified Google Drive backup exists.',
+            ok: true,
+            message: `Verified Stage 2 Google Drive sync complete (${uploaded} file${uploaded === 1 ? '' : 's'} verified).`,
           };
         }
+        if (!resp.ok || !data.archived) {
+          if (resp.ok && data.reason === 'nothing_to_archive') {
+            if (
+              this.lastVerifiedSeqWatermark > 0 &&
+              this.lastAcceptedSeqNo <= this.lastVerifiedSeqWatermark
+            ) {
+              return { ok: true, message: 'All workspace data is already backed up to Google Drive.' };
+            }
+            return {
+              ok: false,
+              message: 'No pending changes to archive yet, and no verified Google Drive backup exists.',
+            };
+          }
+          const detail =
+            data.errorCode === 'DUPLICATE_DRIVE_FOLDERS_DETECTED'
+              ? (data.errorMessage
+                  ? `${data.errorMessage} Please resolve duplicates in Google Drive before retrying.`
+                  : 'Duplicate Google Drive folders detected. Please resolve duplicates in Google Drive before retrying.')
+              : data.errorMessage ||
+                data.error ||
+                (data.reconnectRequired || data.errorCode === 'DRIVE_RECONNECT_REQUIRED'
+                  ? 'Google Drive authorization expired. Please reconnect Google Drive.'
+                  : data.errorCode === 'SYNC_IN_PROGRESS' || data.reason === 'archive_lock_busy'
+                    ? 'Another Drive sync is already in progress. Please wait a moment.'
+                    : data.errorCode === 'DRIVE_CONNECTION_NOT_READY' || data.errorCode === 'cloud_disconnected'
+                      ? 'Google Drive folder provisioning is not complete yet. Verify Drive setup in Settings.'
+                      : 'Unable to complete verified Google Drive sync right now. Changes remain safely saved in PostgreSQL.');
+          return {
+            ok: false,
+            message: detail,
+          };
+        }
+        return { ok: true, message: 'Verified backup completed to Google Drive.' };
+      } catch (err) {
+        const isAbort =
+          (err instanceof Error && err.name === 'AbortError') || controller.signal.aborted;
+        await this.refreshStatus().catch(() => undefined);
         return {
           ok: false,
-          message:
-            data.errorMessage ||
-            data.error ||
-            (data.reconnectRequired || data.errorCode === 'DRIVE_RECONNECT_REQUIRED'
-              ? 'Google Drive authorization expired. Please reconnect Google Drive.'
-              : data.errorCode === 'SYNC_IN_PROGRESS' || data.reason === 'archive_lock_busy'
-                ? 'Another Drive sync is already in progress. Please wait a moment.'
-                : data.errorCode === 'DRIVE_CONNECTION_NOT_READY' || data.errorCode === 'cloud_disconnected'
-                  ? 'Google Drive folder provisioning is not complete yet. Verify Drive setup in Settings.'
-                  : 'Unable to complete verified Google Drive sync right now.'),
+          message: isAbort
+            ? 'Google Drive sync timed out. Your CRM changes remain safely saved in PostgreSQL. Retry when ready.'
+            : 'Network error while requesting Google Drive sync. Your CRM changes remain safely saved in PostgreSQL.',
         };
+      } finally {
+        clearTimeout(timeoutHandle);
+        if (this.archivalStatus === 'archiving') {
+          this.archivalStatus = 'idle';
+        }
+        this.archiveInFlightPromise = null;
+        if (!this.destroyed) {
+          this.emitUiState(await this.getCurrentPendingOutboxCount().catch(() => 0));
+        }
       }
-      return { ok: true, message: 'Verified backup completed to Google Drive.' };
-    } catch {
-      await this.refreshStatus();
-      return { ok: false, message: 'Network error while requesting cloud archive.' };
-    }
+    };
+
+    const p = run();
+    this.archiveInFlightPromise = p;
+    return p;
   }
 
   async pullFromGoogleDrive(options?: {
@@ -2387,49 +2442,64 @@ export class WorkspaceSyncController {
       throw new Error('Sign in required before pulling from Google Drive.');
     }
 
-    const resp = await this.fetchImpl(
-      `/api/workspaces/${encodeURIComponent(this.opts.workspaceId)}/sync/drive-pull`,
-      {
-        method: 'POST',
-        headers: {
-          ...headers,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          applyMode: options?.applyMode ?? 'apply',
-          includeLegacyStage1: options?.includeLegacyStage1 ?? true,
-        }),
+    const controller = new AbortController();
+    const timeoutHandle = setTimeout(() => {
+      controller.abort();
+    }, this.manualSyncTimeoutMs);
+
+    try {
+      const resp = await this.fetchImpl(
+        `/api/workspaces/${encodeURIComponent(this.opts.workspaceId)}/sync/drive-pull`,
+        {
+          method: 'POST',
+          headers: {
+            ...headers,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            applyMode: options?.applyMode ?? 'apply',
+            includeLegacyStage1: options?.includeLegacyStage1 ?? true,
+          }),
+          signal: controller.signal,
+        }
+      );
+
+      const data = (await resp.json().catch(() => ({}))) as Partial<DrivePullResult> & {
+        error?: string;
+        code?: string;
+      };
+
+      if (!resp.ok || data.ok === false) {
+        const code = data.code || data.errorCode || '';
+        const message =
+          data.error ||
+          data.errorMessage ||
+          (resp.status === 401 || code === 'DRIVE_RECONNECT_REQUIRED' || data.reconnectRequired
+            ? 'Google Drive authorization expired or was revoked. Please reconnect Google Drive.'
+            : code === 'PULL_IN_PROGRESS'
+              ? 'Another Google Drive pull is already running for this workspace. Please wait a moment.'
+              : code === 'DRIVE_CONNECTION_NOT_READY'
+                ? 'Google Drive is not connected or provisioned yet for this workspace.'
+                : 'Unable to pull CRM data from Google Drive.');
+        throw new Error(message);
       }
-    );
 
-    const data = (await resp.json().catch(() => ({}))) as Partial<DrivePullResult> & {
-      error?: string;
-      code?: string;
-    };
-
-    if (!resp.ok || data.ok === false) {
-      const code = data.code || data.errorCode || '';
-      const message =
-        data.error ||
-        data.errorMessage ||
-        (resp.status === 401 || code === 'DRIVE_RECONNECT_REQUIRED' || data.reconnectRequired
-          ? 'Google Drive authorization expired or was revoked. Please reconnect Google Drive.'
-          : code === 'PULL_IN_PROGRESS'
-            ? 'Another Google Drive pull is already running for this workspace. Please wait a moment.'
-            : code === 'DRIVE_CONNECTION_NOT_READY'
-              ? 'Google Drive is not connected or provisioned yet for this workspace.'
-              : 'Unable to pull CRM data from Google Drive.');
-      throw new Error(message);
+      const pullResult = data as DrivePullResult;
+      const isPreview = (options?.applyMode ?? 'apply') === 'preview';
+      if (!isPreview && (pullResult.restoredCount > 0 || pullResult.conflictCount > 0)) {
+        await this.initializeAndRestore();
+      } else {
+        await this.refreshStatus();
+      }
+      return pullResult;
+    } catch (err) {
+      if ((err instanceof Error && err.name === 'AbortError') || controller.signal.aborted) {
+        throw new Error('Google Drive pull timed out. Your PostgreSQL workspace data was not altered.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeoutHandle);
     }
-
-    const pullResult = data as DrivePullResult;
-    const isPreview = (options?.applyMode ?? 'apply') === 'preview';
-    if (!isPreview && (pullResult.restoredCount > 0 || pullResult.conflictCount > 0)) {
-      await this.initializeAndRestore();
-    } else {
-      await this.refreshStatus();
-    }
-    return pullResult;
   }
 
   async applyIncomingSseOperation(op: {

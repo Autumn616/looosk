@@ -24,8 +24,13 @@ import {
   type PreviousSnapshotRef,
   type WorkspaceDriveCollectionSyncRecord,
   type WorkspaceDriveConnectionStatus,
+  type WorkspaceMemberDriveFolderRecord,
   WorkspaceDriveRepository,
 } from './workspaceDriveRepository.ts';
+import type {
+  InaccessibleDriveFileItem,
+  RepairedDriveFolderItem,
+} from './workspaceDriveProvisioner.ts';
 
 export const STAGE2_SYNC_SCHEMA_VERSION = 1;
 export const STAGE2_MAX_PREVIOUS_SNAPSHOTS = 10;
@@ -292,6 +297,8 @@ export interface Stage2DriveSyncResult {
   reconnectRequired?: boolean;
   errorCode?: string;
   errorMessage?: string;
+  repairedFolders?: RepairedDriveFolderItem[];
+  inaccessibleFiles?: InaccessibleDriveFileItem[];
 }
 
 export interface Stage2ReconcileDiff {
@@ -805,6 +812,43 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
     return created;
   };
 
+  const driveListFoldersByExactName = async (params: {
+    accessToken: string;
+    parentId: string;
+    name: string;
+  }): Promise<DriveApiNode[]> => {
+    const clauses = [
+      `mimeType = '${DRIVE_FOLDER_MIME}'`,
+      `name = '${escapeQueryVal(params.name)}'`,
+      'trashed = false',
+      `'${escapeQueryVal(params.parentId)}' in parents`,
+    ];
+    const q = encodeURIComponent(clauses.join(' and '));
+    const fields = encodeURIComponent('files(id,name,mimeType,trashed,parents,appProperties)');
+    const resp = await fetchImpl(
+      `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=20&fields=${fields}`,
+      { headers: { Authorization: `Bearer ${params.accessToken}` } }
+    );
+    if (resp.status === 401) {
+      throw new Stage2DriveAuthError(
+        'Google Drive authorization expired or was revoked. Please reconnect Google Drive.'
+      );
+    }
+    if (!resp.ok) {
+      throw new Error(`Google Drive duplicate folder check failed (${resp.status}).`);
+    }
+    const data = (await resp.json().catch(() => ({}))) as { files?: DriveApiNode[] };
+    return (data.files || []).filter(
+      (f) =>
+        f &&
+        f.id &&
+        f.mimeType === DRIVE_FOLDER_MIME &&
+        !f.trashed &&
+        f.name === params.name &&
+        (!Array.isArray(f.parents) || f.parents.length === 0 || f.parents.includes(params.parentId))
+    );
+  };
+
   const ensureCanonicalSubfolder = async (params: {
     accessToken: string;
     storedFolderId?: string | null;
@@ -812,37 +856,75 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
     parentId: string;
     appProps: Record<string, string>;
     nodeLabel: string;
-  }): Promise<string> => {
+    allowMissingOrTrashedRepair?: boolean;
+    parentWasReplaced?: boolean;
+    checkDuplicateNameUnderParent?: boolean;
+    allowMissingOptionalPropKeys?: string[];
+  }): Promise<{
+    id: string;
+    repairedFromMissingOrTrashed: boolean;
+    recovered: boolean;
+    previousFolderId: string | null;
+  }> => {
+    let repairedFromMissingOrTrashed = false;
+    let previousFolderId: string | null = null;
+    const allowRepair = params.allowMissingOrTrashedRepair ?? true;
+    const optionalKeys = new Set(params.allowMissingOptionalPropKeys || []);
+
     if (params.storedFolderId) {
       const existing = await driveGetMeta(params.accessToken, params.storedFolderId);
-      if (!existing || existing.trashed || existing.mimeType !== DRIVE_FOLDER_MIME) {
-        throw new DriveFolderRepairError(
-          'DRIVE_FOLDER_REPAIR_REQUIRED',
-          `Stored canonical folder for ${params.nodeLabel} is missing, trashed, or invalid.`,
-          { folderId: params.storedFolderId }
-        );
+      let detachedByReplacedParent = false;
+      if (existing && !existing.trashed && existing.mimeType === DRIVE_FOLDER_MIME) {
+        if (!Array.isArray(existing.parents) || !existing.parents.includes(params.parentId)) {
+          if (allowRepair && params.parentWasReplaced) {
+            detachedByReplacedParent = true;
+          } else {
+            throw new DriveFolderRepairError(
+              'DRIVE_FOLDER_REPAIR_REQUIRED',
+              `Stored canonical folder for ${params.nodeLabel} is no longer inside its expected parent.`,
+              { folderId: params.storedFolderId }
+            );
+          }
+        }
       }
-      if (
-        !Array.isArray(existing.parents) ||
-        !existing.parents.includes(params.parentId)
-      ) {
-        throw new DriveFolderRepairError(
-          'DRIVE_FOLDER_REPAIR_REQUIRED',
-          `Stored canonical folder for ${params.nodeLabel} is no longer inside its expected parent.`,
-          { folderId: params.storedFolderId }
-        );
-      }
-      const actualProps = existing.appProperties || {};
-      for (const [k, v] of Object.entries(params.appProps)) {
-        if (actualProps[k] !== v) {
+      if (!existing || existing.trashed || existing.mimeType !== DRIVE_FOLDER_MIME || detachedByReplacedParent) {
+        if (!allowRepair) {
           throw new DriveFolderRepairError(
             'DRIVE_FOLDER_REPAIR_REQUIRED',
-            `Stored canonical folder for ${params.nodeLabel} failed appProperties check (${k}).`,
+            `Stored canonical folder for ${params.nodeLabel} is missing, trashed, or invalid.`,
             { folderId: params.storedFolderId }
           );
         }
+        repairedFromMissingOrTrashed = true;
+        previousFolderId = params.storedFolderId;
+      } else {
+        const actualProps = existing.appProperties || {};
+        for (const [k, v] of Object.entries(params.appProps)) {
+          if (actualProps[k] === undefined && optionalKeys.has(k)) {
+            continue;
+          }
+          if (
+            k === 'veyloNodeKey' &&
+            actualProps[k] &&
+            (actualProps[k] === v || actualProps[k] === `${v}:root` || `${actualProps[k]}:root` === v)
+          ) {
+            continue;
+          }
+          if (actualProps[k] !== v) {
+            throw new DriveFolderRepairError(
+              'DRIVE_FOLDER_REPAIR_REQUIRED',
+              `Stored canonical folder for ${params.nodeLabel} failed appProperties check (${k}).`,
+              { folderId: params.storedFolderId }
+            );
+          }
+        }
+        return {
+          id: existing.id,
+          repairedFromMissingOrTrashed: false,
+          recovered: false,
+          previousFolderId: null,
+        };
       }
-      return existing.id;
     }
 
     const recovered = await driveFindFolderByAppProps({
@@ -850,7 +932,73 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
       parentId: params.parentId,
       appProps: params.appProps,
     });
-    if (recovered) return recovered.id;
+    if (recovered) {
+      return {
+        id: recovered.id,
+        repairedFromMissingOrTrashed,
+        recovered: true,
+        previousFolderId,
+      };
+    }
+
+    if (params.checkDuplicateNameUnderParent) {
+      const rawCandidates = await driveListFoldersByExactName({
+        accessToken: params.accessToken,
+        parentId: params.parentId,
+        name: params.name,
+      });
+      const candidates = rawCandidates.filter((c) => {
+        const ap = c.appProperties;
+        if (
+          ap?.veyloWorkspaceId &&
+          params.appProps.veyloWorkspaceId &&
+          ap.veyloWorkspaceId !== params.appProps.veyloWorkspaceId
+        ) {
+          return false;
+        }
+        if (
+          ap?.veyloUserId &&
+          params.appProps.veyloUserId &&
+          ap.veyloUserId !== params.appProps.veyloUserId
+        ) {
+          return false;
+        }
+        return true;
+      });
+      if (candidates.length > 1) {
+        throw new DriveFolderRepairError(
+          'DUPLICATE_DRIVE_FOLDERS_DETECTED',
+          `Multiple existing "${params.name}" folders were found under ${params.nodeLabel}. Manual repair required.`,
+          { duplicateFolderIds: candidates.map((c) => c.id) }
+        );
+      }
+      if (candidates.length === 1) {
+        const match = candidates[0]!;
+        const actualProps = match.appProperties || {};
+        if (
+          actualProps.veyloWorkspaceId &&
+          params.appProps.veyloWorkspaceId &&
+          actualProps.veyloWorkspaceId !== params.appProps.veyloWorkspaceId
+        ) {
+          throw new DriveFolderRepairError(
+            'DRIVE_FOLDER_REPAIR_REQUIRED',
+            `Existing "${params.name}" folder (${match.id}) belongs to a different workspace.`,
+            { folderId: match.id }
+          );
+        }
+        if (
+          actualProps.veyloUserId &&
+          params.appProps.veyloUserId &&
+          actualProps.veyloUserId !== params.appProps.veyloUserId
+        ) {
+          throw new DriveFolderRepairError(
+            'DRIVE_FOLDER_REPAIR_REQUIRED',
+            `Existing "${params.name}" folder (${match.id}) belongs to a different user.`,
+            { folderId: match.id }
+          );
+        }
+      }
+    }
 
     const created = await driveCreateFolder({
       accessToken: params.accessToken,
@@ -858,7 +1006,25 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
       parentId: params.parentId,
       appProps: params.appProps,
     });
-    return created.id;
+    if (repairedFromMissingOrTrashed) {
+      const readBack = await driveGetMeta(params.accessToken, created.id);
+      if (
+        !readBack ||
+        readBack.trashed ||
+        readBack.mimeType !== DRIVE_FOLDER_MIME ||
+        (Array.isArray(readBack.parents) &&
+          readBack.parents.length > 0 &&
+          !readBack.parents.includes(params.parentId))
+      ) {
+        throw new Error(`Post-creation Google Drive verification failed for ${params.nodeLabel}.`);
+      }
+    }
+    return {
+      id: created.id,
+      repairedFromMissingOrTrashed,
+      recovered: false,
+      previousFolderId,
+    };
   };
 
   const driveFindFileByAppProps = async (params: {
@@ -1471,24 +1637,497 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
           memberFolders.find((m) => m.memberRole === 'company_admin' && m.crmFolderId) ??
           null;
 
-        // Collect baseline groups if a manual force sync runs with zero pending sync_operations
-        // (e.g., pre-Stage-2 records that exist in PostgreSQL sync_records without a verified Drive snapshot).
+        const repairedFolders: RepairedDriveFolderItem[] = [];
+        const inaccessibleFiles: InaccessibleDriveFileItem[] = [];
+        const recordedInaccessibleIds = new Set<string>();
+        const pushInaccessibleFile = (item: InaccessibleDriveFileItem) => {
+          if (recordedInaccessibleIds.has(item.driveFileId)) return;
+          recordedInaccessibleIds.add(item.driveFileId);
+          inaccessibleFiles.push(item);
+        };
+        const repairedMemberUids = new Set<string>();
+        const replacedFolderIds = new Set<string>();
+        const repairedCrmByOwner = new Map<string, boolean>();
+        const repairedCollectionMap = new Map<
+          string,
+          { colFolderId: string; snapshotsFolderId: string; journalFolderId: string; repairedAny: boolean }
+        >();
+        const collectionPrecheckFailures = new Map<
+          string,
+          { ownerUid: string; collection: string; error: string }
+        >();
+
+        const handleWorkspaceLevelFailure = async (err: unknown): Promise<Stage2DriveSyncResult> => {
+          const classified = classifyStage2DriveError(err);
+          const safeMsg = classified.message;
+          const code = classified.isAuth
+            ? 'DRIVE_RECONNECT_REQUIRED'
+            : err instanceof DriveFolderRepairError || err instanceof DriveIdentityError
+              ? err.code
+              : 'DRIVE_FOLDER_REPAIR_REQUIRED';
+          if (classified.isAuth) {
+            await options.repository
+              .markConnectionStatus(workspaceId, 'needs_reconnect', { lastError: safeMsg.slice(0, 500) })
+              .catch(() => undefined);
+          }
+          await options.executor
+            .query(
+              `UPDATE sync_workspace_state
+               SET drive_sync_status = $2,
+                   archival_status = $3,
+                   drive_last_error = $4,
+                   updated_at = NOW()
+               WHERE workspace_id = $1`,
+              [
+                workspaceId,
+                classified.isAuth ? 'needs_reconnect' : 'failed',
+                classified.isAuth ? 'auth_expired' : 'error',
+                safeMsg.slice(0, 500),
+              ]
+            )
+            .catch(() => undefined);
+          return {
+            synced: false,
+            workspaceId,
+            syncedOpsCount: 0,
+            collectionsUpdated: [],
+            filesUploaded: [],
+            failedCollections: [],
+            lastSyncedSeqNo: 0,
+            verifiedAt: null,
+            reconnectRequired: classified.isAuth,
+            errorCode: code,
+            errorMessage: safeMsg,
+            repairedFolders,
+            inaccessibleFiles,
+          };
+        };
+
+        // 0a. Fail-closed workspace root verification (never silently create a second Veylo CRM root!)
+        try {
+          if (!conn.rootFolderId) {
+            throw new DriveFolderRepairError(
+              'DRIVE_FOLDER_REPAIR_REQUIRED',
+              'Workspace Veylo CRM root folder ID is not bound in PostgreSQL.'
+            );
+          }
+          const rootMeta = await driveGetMeta(accessToken, conn.rootFolderId);
+          if (!rootMeta || rootMeta.trashed || rootMeta.mimeType !== DRIVE_FOLDER_MIME) {
+            throw new DriveFolderRepairError(
+              'DRIVE_FOLDER_REPAIR_REQUIRED',
+              `Workspace canonical root folder (${conn.rootFolderId}) is missing, trashed, or no longer a folder.`,
+              { folderId: conn.rootFolderId }
+            );
+          }
+          const isFlatRootLayout = !conn.workspaceRootFolderId || conn.workspaceRootFolderId === conn.rootFolderId;
+          if (
+            isFlatRootLayout &&
+            rootMeta.appProperties?.veyloWorkspaceId &&
+            rootMeta.appProperties.veyloWorkspaceId !== workspaceId
+          ) {
+            throw new DriveFolderRepairError(
+              'DRIVE_FOLDER_REPAIR_REQUIRED',
+              `Workspace canonical root folder (${conn.rootFolderId}) belongs to a different workspace (${rootMeta.appProperties.veyloWorkspaceId}).`,
+              { folderId: conn.rootFolderId }
+            );
+          }
+          if (conn.workspaceRootFolderId && conn.workspaceRootFolderId !== conn.rootFolderId) {
+            const wsMeta = await driveGetMeta(accessToken, conn.workspaceRootFolderId);
+            if (
+              !wsMeta ||
+              wsMeta.trashed ||
+              wsMeta.mimeType !== DRIVE_FOLDER_MIME ||
+              (Array.isArray(wsMeta.parents) &&
+                wsMeta.parents.length > 0 &&
+                !wsMeta.parents.includes(conn.rootFolderId))
+            ) {
+              throw new DriveFolderRepairError(
+                'DRIVE_FOLDER_REPAIR_REQUIRED',
+                `Workspace container folder (${conn.workspaceRootFolderId}) is missing, trashed, or outside the canonical Veylo CRM root.`,
+                { folderId: conn.workspaceRootFolderId }
+              );
+            }
+          }
+          if (conn.membersFolderId && conn.membersFolderId !== conn.rootFolderId) {
+            const expectedMembersParent = conn.workspaceRootFolderId || conn.rootFolderId;
+            const memMeta = await driveGetMeta(accessToken, conn.membersFolderId);
+            if (
+              !memMeta ||
+              memMeta.trashed ||
+              memMeta.mimeType !== DRIVE_FOLDER_MIME ||
+              (Array.isArray(memMeta.parents) &&
+                memMeta.parents.length > 0 &&
+                !memMeta.parents.includes(expectedMembersParent))
+            ) {
+              throw new DriveFolderRepairError(
+                'DRIVE_FOLDER_REPAIR_REQUIRED',
+                `Workspace Members folder (${conn.membersFolderId}) is missing, trashed, or outside its expected workspace parent.`,
+                { folderId: conn.membersFolderId }
+              );
+            }
+          }
+        } catch (rootErr) {
+          if (
+            rootErr instanceof DriveFolderRepairError ||
+            rootErr instanceof DriveIdentityError ||
+            rootErr instanceof Stage2DriveAuthError ||
+            (rootErr && typeof rootErr === 'object' && 'status' in rootErr && [401, 403, 404, 409, 422].includes(Number((rootErr as any).status)))
+          ) {
+            return handleWorkspaceLevelFailure(rootErr);
+          }
+          // Transient network error (e.g. 503): fall through to let collection loop record failure in failedCollections
+        }
+
+        const safeFolderSeg = (v: string) =>
+          String(v || '')
+            .trim()
+            .replace(/[^a-zA-Z0-9._-]/g, '_')
+            .slice(0, 128);
+
+        const ensureMemberRootAndCrmPath = async (
+          member: WorkspaceMemberDriveFolderRecord
+        ): Promise<{ member: WorkspaceMemberDriveFolderRecord; crmReplaced: boolean }> => {
+          if (repairedMemberUids.has(member.userId)) {
+            return {
+              member: memberByUid.get(member.userId) ?? member,
+              crmReplaced: Boolean(repairedCrmByOwner.get(member.userId)),
+            };
+          }
+
+          if (options.identityRegistry) {
+            await options.identityRegistry.assertPostgresMatchesFirestore({
+              workspaceId,
+              firebaseUid: member.userId,
+              pgUserDriveFolderId: member.memberRootFolderId,
+            });
+          }
+
+          const expectedMemberParent = conn.membersFolderId || conn.rootFolderId!;
+          const rolePrefix = member.memberRole === 'company_admin' ? 'Admin' : 'Staff';
+          const memberDisplayName = `${rolePrefix}_${safeFolderSeg(member.userId)}`;
+
+          const memberRootRes = await ensureCanonicalSubfolder({
+            accessToken,
+            storedFolderId: member.memberRootFolderId,
+            name: memberDisplayName,
+            parentId: expectedMemberParent,
+            appProps: {
+              veyloWorkspaceId: workspaceId,
+              veyloUserId: member.userId,
+              veyloNodeKey: `member:${member.userId}`,
+            },
+            nodeLabel: `member:${member.userId}`,
+            allowMissingOrTrashedRepair: true,
+            checkDuplicateNameUnderParent: true,
+          });
+          if (memberRootRes.repairedFromMissingOrTrashed) {
+            if (memberRootRes.previousFolderId) {
+              replacedFolderIds.add(memberRootRes.previousFolderId);
+            }
+            repairedFolders.push({
+              scope: 'member',
+              userId: member.userId,
+              folderName: memberDisplayName,
+              previousFolderId: memberRootRes.previousFolderId,
+              newFolderId: memberRootRes.id,
+              parentFolderId: expectedMemberParent,
+              action: memberRootRes.recovered ? 'recovered_by_app_properties' : 'recreated',
+            });
+          }
+
+          const crmRes = await ensureCanonicalSubfolder({
+            accessToken,
+            storedFolderId: member.crmFolderId,
+            name: 'CRM',
+            parentId: memberRootRes.id,
+            appProps: {
+              veyloWorkspaceId: workspaceId,
+              veyloUserId: member.userId,
+              veyloNodeKey: `member:${member.userId}:crm`,
+            },
+            nodeLabel: `${member.userId}/CRM`,
+            allowMissingOrTrashedRepair: true,
+            parentWasReplaced: memberRootRes.repairedFromMissingOrTrashed,
+            checkDuplicateNameUnderParent: true,
+          });
+          if (crmRes.repairedFromMissingOrTrashed) {
+            if (crmRes.previousFolderId) {
+              replacedFolderIds.add(crmRes.previousFolderId);
+            }
+            repairedFolders.push({
+              scope: 'member_subfolder',
+              userId: member.userId,
+              folderName: 'CRM',
+              previousFolderId: crmRes.previousFolderId,
+              newFolderId: crmRes.id,
+              parentFolderId: memberRootRes.id,
+              action: crmRes.recovered ? 'recovered_by_app_properties' : 'recreated',
+            });
+          }
+
+          let updatedMember = member;
+          if (memberRootRes.id !== member.memberRootFolderId || crmRes.id !== member.crmFolderId) {
+            updatedMember = await options.repository.upsertMemberFolder({
+              workspaceId,
+              userId: member.userId,
+              membershipId: member.membershipId,
+              memberRole: member.memberRole,
+              memberRootFolderId: memberRootRes.id,
+              crmFolderId: crmRes.id,
+              importsFolderId: member.importsFolderId,
+              attachmentsFolderId: member.attachmentsFolderId,
+              exportsFolderId: member.exportsFolderId,
+              documentsFolderId: member.documentsFolderId,
+              otherCollectionsFolderId: member.otherCollectionsFolderId,
+              provisionStatus: member.provisionStatus,
+              accessStatus: member.accessStatus,
+              lastError: member.lastError,
+              verifiedAt: new Date(nowMs()),
+            });
+            memberByUid.set(member.userId, updatedMember);
+
+            if (options.identityRegistry && memberRootRes.repairedFromMissingOrTrashed) {
+              await options.identityRegistry.recordUserDriveIdentity({
+                firebaseUid: member.userId,
+                workspaceId,
+                driveFolderId: updatedMember.memberRootFolderId!,
+                role: member.memberRole === 'company_admin' ? 'admin' : 'staff',
+                allowReplace: true,
+              });
+            }
+          }
+
+          repairedMemberUids.add(member.userId);
+          repairedCrmByOwner.set(member.userId, crmRes.repairedFromMissingOrTrashed);
+          return {
+            member: updatedMember,
+            crmReplaced: crmRes.repairedFromMissingOrTrashed,
+          };
+        };
+
+        const ensureCollectionHierarchy = async (paramsCol: {
+          member: WorkspaceMemberDriveFolderRecord;
+          module: string;
+          existingCol: WorkspaceDriveCollectionSyncRecord | null;
+        }): Promise<{
+          colFolderId: string;
+          snapshotsFolderId: string;
+          journalFolderId: string;
+          repairedAny: boolean;
+        }> => {
+          const cacheKey = `${paramsCol.member.userId}::${paramsCol.module}`;
+          const cached = repairedCollectionMap.get(cacheKey);
+          if (cached) return cached;
+
+          const { member: verifiedMember, crmReplaced } = await ensureMemberRootAndCrmPath(paramsCol.member);
+          const spec = getCollectionSchemaSpec(paramsCol.module);
+
+          let collectionParentId = verifiedMember.crmFolderId!;
+          let colParentReplaced = crmReplaced;
+          if (spec.isOtherCollection) {
+            const otherRes = await ensureCanonicalSubfolder({
+              accessToken,
+              storedFolderId: verifiedMember.otherCollectionsFolderId,
+              name: 'OtherCollections',
+              parentId: verifiedMember.crmFolderId!,
+              appProps: {
+                veyloWorkspaceId: workspaceId,
+                veyloUserId: verifiedMember.userId,
+                veyloNodeKey: `member:${verifiedMember.userId}:crm:OtherCollections`,
+              },
+              nodeLabel: `${verifiedMember.userId}/CRM/OtherCollections`,
+              allowMissingOrTrashedRepair: true,
+              parentWasReplaced: crmReplaced,
+              checkDuplicateNameUnderParent: true,
+            });
+            if (otherRes.repairedFromMissingOrTrashed) {
+              if (otherRes.previousFolderId) {
+                replacedFolderIds.add(otherRes.previousFolderId);
+              }
+              repairedFolders.push({
+                scope: 'collection',
+                userId: verifiedMember.userId,
+                folderName: 'OtherCollections',
+                previousFolderId: otherRes.previousFolderId,
+                newFolderId: otherRes.id,
+                parentFolderId: verifiedMember.crmFolderId!,
+                action: otherRes.recovered ? 'recovered_by_app_properties' : 'recreated',
+              });
+            }
+            if (otherRes.id !== verifiedMember.otherCollectionsFolderId) {
+              await options.repository.setMemberOtherCollectionsFolderId(
+                workspaceId,
+                verifiedMember.userId,
+                otherRes.id
+              );
+              verifiedMember.otherCollectionsFolderId = otherRes.id;
+            }
+            collectionParentId = otherRes.id;
+            colParentReplaced = colParentReplaced || otherRes.repairedFromMissingOrTrashed;
+          }
+
+          const colRes = await ensureCanonicalSubfolder({
+            accessToken,
+            storedFolderId: paramsCol.existingCol?.collectionFolderId,
+            name: spec.folderName,
+            parentId: collectionParentId,
+            appProps: {
+              veyloWorkspaceId: workspaceId,
+              veyloUserId: verifiedMember.userId,
+              veyloNodeKey: `member:${verifiedMember.userId}:crm:${paramsCol.module}`,
+            },
+            nodeLabel: `${verifiedMember.userId}/CRM/${spec.folderName}`,
+            allowMissingOrTrashedRepair: true,
+            parentWasReplaced: colParentReplaced,
+            checkDuplicateNameUnderParent: true,
+          });
+          if (colRes.repairedFromMissingOrTrashed) {
+            if (colRes.previousFolderId) {
+              replacedFolderIds.add(colRes.previousFolderId);
+            }
+            repairedFolders.push({
+              scope: 'collection',
+              userId: verifiedMember.userId,
+              collection: paramsCol.module,
+              folderName: spec.folderName,
+              previousFolderId: colRes.previousFolderId,
+              newFolderId: colRes.id,
+              parentFolderId: collectionParentId,
+              action: colRes.recovered ? 'recovered_by_app_properties' : 'recreated',
+            });
+          }
+
+          const snapRes = await ensureCanonicalSubfolder({
+            accessToken,
+            storedFolderId: paramsCol.existingCol?.snapshotsFolderId,
+            name: 'snapshots',
+            parentId: colRes.id,
+            appProps: {
+              veyloWorkspaceId: workspaceId,
+              veyloUserId: verifiedMember.userId,
+              veyloNodeKey: `member:${verifiedMember.userId}:crm:${paramsCol.module}:snapshots`,
+            },
+            nodeLabel: `${verifiedMember.userId}/CRM/${spec.folderName}/snapshots`,
+            allowMissingOrTrashedRepair: true,
+            parentWasReplaced: colRes.repairedFromMissingOrTrashed,
+            checkDuplicateNameUnderParent: true,
+          });
+          if (snapRes.repairedFromMissingOrTrashed) {
+            if (snapRes.previousFolderId) {
+              replacedFolderIds.add(snapRes.previousFolderId);
+            }
+            repairedFolders.push({
+              scope: 'collection_subfolder',
+              userId: verifiedMember.userId,
+              collection: paramsCol.module,
+              folderName: `${spec.folderName}/snapshots`,
+              previousFolderId: snapRes.previousFolderId,
+              newFolderId: snapRes.id,
+              parentFolderId: colRes.id,
+              action: snapRes.recovered ? 'recovered_by_app_properties' : 'recreated',
+            });
+          }
+
+          const journalRes = await ensureCanonicalSubfolder({
+            accessToken,
+            storedFolderId: paramsCol.existingCol?.journalFolderId,
+            name: 'journal',
+            parentId: colRes.id,
+            appProps: {
+              veyloWorkspaceId: workspaceId,
+              veyloUserId: verifiedMember.userId,
+              veyloNodeKey: `member:${verifiedMember.userId}:crm:${paramsCol.module}:journal`,
+            },
+            nodeLabel: `${verifiedMember.userId}/CRM/${spec.folderName}/journal`,
+            allowMissingOrTrashedRepair: true,
+            parentWasReplaced: colRes.repairedFromMissingOrTrashed,
+            checkDuplicateNameUnderParent: true,
+          });
+          if (journalRes.repairedFromMissingOrTrashed) {
+            if (journalRes.previousFolderId) {
+              replacedFolderIds.add(journalRes.previousFolderId);
+            }
+            repairedFolders.push({
+              scope: 'collection_subfolder',
+              userId: verifiedMember.userId,
+              collection: paramsCol.module,
+              folderName: `${spec.folderName}/journal`,
+              previousFolderId: journalRes.previousFolderId,
+              newFolderId: journalRes.id,
+              parentFolderId: colRes.id,
+              action: journalRes.recovered ? 'recovered_by_app_properties' : 'recreated',
+            });
+          }
+
+          if (
+            paramsCol.existingCol &&
+            (colRes.id !== paramsCol.existingCol.collectionFolderId ||
+              snapRes.id !== paramsCol.existingCol.snapshotsFolderId ||
+              journalRes.id !== paramsCol.existingCol.journalFolderId)
+          ) {
+            await options.repository.updateCollectionSyncFolderIds({
+              workspaceId,
+              ownerUid: verifiedMember.userId,
+              collectionName: paramsCol.module,
+              collectionFolderId: colRes.id,
+              snapshotsFolderId: snapRes.id,
+              journalFolderId: journalRes.id,
+            });
+          }
+
+          const out = {
+            colFolderId: colRes.id,
+            snapshotsFolderId: snapRes.id,
+            journalFolderId: journalRes.id,
+            repairedAny:
+              colRes.repairedFromMissingOrTrashed ||
+              snapRes.repairedFromMissingOrTrashed ||
+              journalRes.repairedFromMissingOrTrashed ||
+              crmReplaced,
+          };
+          repairedCollectionMap.set(cacheKey, out);
+          return out;
+        };
+
+        // Collect baseline groups during manual force sync (when pending ops = 0 OR existing synced collections need folder/file verification)
         const baselineGroups = new Map<
           string,
           { ownerUid: string; module: string; baselineWatermarkSeq: number }
         >();
-        if (pendingRes.rows.length === 0 && params.force) {
-          const recAggRes = await options.executor.query<{
-            owner_uid: string | null;
-            module: string;
-            max_seq: string | number | null;
-          }>(
-            `SELECT owner_uid, module, MAX(last_seq_no) AS max_seq
-             FROM sync_records
-             WHERE workspace_id = $1
-             GROUP BY owner_uid, module`,
-            [workspaceId]
-          );
+        if (params.force) {
+          // In force sync, ensure active member root & CRM folders are verified/repaired even if workspace currently has zero sync_records
+          for (const m of memberFolders) {
+            if (m.accessStatus !== 'active' || m.provisionStatus !== 'completed') continue;
+            if (params.restrictToOwnerUid && m.userId !== params.restrictToOwnerUid) continue;
+            try {
+              await ensureMemberRootAndCrmPath(m);
+            } catch (memErr) {
+              if (memErr instanceof Stage2DriveAuthError || memErr instanceof DriveIdentityError) {
+                return handleWorkspaceLevelFailure(memErr);
+              }
+            }
+          }
+
+          const [recAggRes, allColSyncs] = await Promise.all([
+            options.executor.query<{
+              owner_uid: string | null;
+              module: string;
+              max_seq: string | number | null;
+            }>(
+              `SELECT owner_uid, module, MAX(last_seq_no) AS max_seq
+               FROM sync_records
+               WHERE workspace_id = $1
+               GROUP BY owner_uid, module`,
+              [workspaceId]
+            ),
+            options.repository.listCollectionSyncsForWorkspace(workspaceId, params.restrictToOwnerUid),
+          ]);
+
+          const colSyncByKey = new Map<string, WorkspaceDriveCollectionSyncRecord>();
+          for (const cs of allColSyncs) {
+            colSyncByKey.set(`${cs.ownerUid}::${cs.collectionName}`, cs);
+          }
+          const recAggByKey = new Map<string, { ownerUid: string; module: string; maxSeq: number }>();
           for (const row of recAggRes.rows) {
             const mod = String(row.module || 'other');
             const rawOwner = row.owner_uid ? String(row.owner_uid).trim() : '';
@@ -1496,23 +2135,117 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
               rawOwner || (WORKSPACE_SINGLETON_MODULES.has(mod) ? fallbackAdminMember?.userId || '' : '');
             if (!resolvedOwnerUid) continue;
             if (params.restrictToOwnerUid && resolvedOwnerUid !== params.restrictToOwnerUid) continue;
+            recAggByKey.set(`${resolvedOwnerUid}::${mod}`, {
+              ownerUid: resolvedOwnerUid,
+              module: mod,
+              maxSeq: Number(row.max_seq || 0),
+            });
+          }
+
+          // Union of sync_records collections + already-tracked collection_sync rows (so empty/all-deleted collections also verify/repair!)
+          const allCandidateKeys = new Set<string>([
+            ...recAggByKey.keys(),
+            ...colSyncByKey.keys(),
+          ]);
+
+          // Pre-identify modules with pending ops so we don't duplicate baseline work when pending ops already exist
+          const pendingKeySet = new Set<string>();
+          for (const pr of pendingRes.rows) {
+            const mod = String(pr.module || 'other');
+            const actUid = String(pr.actor_uid || '').trim();
+            if (actUid) pendingKeySet.add(`${actUid}::${mod}`);
+          }
+
+          for (const candKey of allCandidateKeys) {
+            const recInfo = recAggByKey.get(candKey);
+            const existingCol = colSyncByKey.get(candKey) ?? null;
+            const resolvedOwnerUid = recInfo?.ownerUid ?? existingCol!.ownerUid;
+            const mod = recInfo?.module ?? existingCol!.collectionName;
             const targetMember = memberByUid.get(resolvedOwnerUid);
             if (!targetMember?.crmFolderId) continue;
-            const maxSeq = Number(row.max_seq || 0);
-            const existingCol = await options.repository.getCollectionSync(
-              workspaceId,
-              targetMember.userId,
-              mod
-            );
-            const needsBaseline =
+            const maxSeq = recInfo?.maxSeq ?? existingCol?.lastSyncedSeq ?? 0;
+
+            let needsBaseline =
               !existingCol ||
               existingCol.syncStatus !== 'synced' ||
               !existingCol.manifestFileId ||
+              !existingCol.schemaFileId ||
               !existingCol.latestSnapshotFileId ||
+              !existingCol.journalFileId ||
               maxSeq > existingCol.lastSyncedSeq;
-            if (needsBaseline) {
-              baselineGroups.set(`${targetMember.userId}::${mod}`, {
-                ownerUid: targetMember.userId,
+
+            if (existingCol) {
+              try {
+                const ensuredCol = await ensureCollectionHierarchy({
+                  member: targetMember,
+                  module: mod,
+                  existingCol,
+                });
+                if (ensuredCol.repairedAny) {
+                  needsBaseline = true;
+                }
+                const fileChecks: Array<{
+                  fileId: string | null;
+                  filename: string;
+                  expectedParentId: string;
+                }> = [
+                  { fileId: existingCol.manifestFileId, filename: 'manifest.json', expectedParentId: ensuredCol.colFolderId },
+                  { fileId: existingCol.schemaFileId, filename: 'schema.json', expectedParentId: ensuredCol.colFolderId },
+                  {
+                    fileId: existingCol.latestSnapshotFileId,
+                    filename: existingCol.latestSnapshotFilename || `${mod}.parquet`,
+                    expectedParentId: ensuredCol.snapshotsFolderId,
+                  },
+                  { fileId: existingCol.journalFileId, filename: 'changes.jsonl', expectedParentId: ensuredCol.journalFolderId },
+                ];
+                for (const fc of fileChecks) {
+                  if (!fc.fileId) {
+                    needsBaseline = true;
+                    continue;
+                  }
+                  const meta = await driveGetMeta(accessToken, fc.fileId);
+                  if (
+                    !meta ||
+                    meta.trashed ||
+                    (Array.isArray(meta.parents) &&
+                      meta.parents.length > 0 &&
+                      !meta.parents.includes(fc.expectedParentId))
+                  ) {
+                    needsBaseline = true;
+                    pushInaccessibleFile({
+                      driveFileId: fc.fileId,
+                      filename: fc.filename,
+                      collection: mod,
+                      subfolderKind: 'crm',
+                      ownerUid: resolvedOwnerUid,
+                      reason: !meta
+                        ? 'Google Drive file not found (404)'
+                        : meta.trashed
+                          ? 'Google Drive file is trashed'
+                          : 'Previous parent folder was deleted/replaced',
+                    });
+                  }
+                }
+              } catch (colCheckErr) {
+                if (colCheckErr instanceof Stage2DriveAuthError) {
+                  return handleWorkspaceLevelFailure(colCheckErr);
+                }
+                if (colCheckErr instanceof DriveIdentityError) {
+                  return handleWorkspaceLevelFailure(colCheckErr);
+                }
+                const classified = classifyStage2DriveError(colCheckErr);
+                collectionPrecheckFailures.set(candKey, {
+                  ownerUid: resolvedOwnerUid,
+                  collection: mod,
+                  error: classified.message,
+                });
+                needsBaseline = false;
+              }
+            }
+
+            if (needsBaseline && (pendingRes.rows.length === 0 || !pendingKeySet.has(candKey))) {
+              baselineGroups.set(candKey, {
+                ownerUid: resolvedOwnerUid,
                 module: mod,
                 baselineWatermarkSeq: maxSeq,
               });
@@ -1520,18 +2253,22 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
           }
         }
 
-        // If no pending ops AND no unverified baseline collections, return current honest status
+        // If no pending ops AND no unverified/repaired baseline collections, return current honest status
         if (pendingRes.rows.length === 0 && baselineGroups.size === 0) {
           const st = await getStatusInternal(workspaceId);
+          const preFailures = Array.from(collectionPrecheckFailures.values());
           return {
-            synced: st.failedOpsCount === 0 && st.pendingOpsCount === 0,
+            synced: preFailures.length === 0 && st.failedOpsCount === 0 && st.pendingOpsCount === 0,
             workspaceId,
             syncedOpsCount: 0,
             collectionsUpdated: [],
             filesUploaded: [],
-            failedCollections: [],
+            failedCollections: preFailures,
             lastSyncedSeqNo: st.lastSyncedSeqNo,
             verifiedAt: st.lastVerifiedDriveSaveAt,
+            repairedFolders,
+            inaccessibleFiles,
+            ...(preFailures[0] ? { errorMessage: preFailures[0].error } : {}),
           };
         }
 
@@ -1725,6 +2462,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
         const collectionsUpdated: string[] = [];
         const filesUploaded: Stage2DriveSyncResult['filesUploaded'] = [];
         let reconnectRequired = false;
+        let topLevelErrorCode: string | undefined;
 
         for (const group of groups.values()) {
           const member = memberByUid.get(group.ownerUid)!;
@@ -1786,122 +2524,18 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
           }
 
           try {
-            // 0. Verify canonical member folder identity against Firestore and Drive parent hierarchy before any upload.
-            if (options.identityRegistry) {
-              await options.identityRegistry.assertPostgresMatchesFirestore({
-                workspaceId,
-                firebaseUid: group.ownerUid,
-                pgUserDriveFolderId: member.memberRootFolderId,
-              });
-            }
-            const memberRootId = member.memberRootFolderId;
-            if (!memberRootId) {
-              throw new DriveFolderRepairError(
-                'DRIVE_FOLDER_REPAIR_REQUIRED',
-                `Canonical member folder ID is missing for ${group.ownerUid}.`
-              );
-            }
-            const memberRootMeta = await driveGetMeta(accessToken, memberRootId);
-            if (!memberRootMeta || memberRootMeta.trashed || memberRootMeta.mimeType !== DRIVE_FOLDER_MIME) {
-              throw new DriveFolderRepairError(
-                'DRIVE_FOLDER_REPAIR_REQUIRED',
-                `Canonical member folder (${memberRootId}) for ${group.ownerUid} is missing, trashed, or not a folder.`
-              );
-            }
-            const expectedMemberParent = conn.membersFolderId || conn.rootFolderId;
-            if (
-              expectedMemberParent &&
-              Array.isArray(memberRootMeta.parents) &&
-              memberRootMeta.parents.length > 0 &&
-              !memberRootMeta.parents.includes(expectedMemberParent)
-            ) {
-              throw new DriveFolderRepairError(
-                'DRIVE_FOLDER_REPAIR_REQUIRED',
-                `Canonical member folder (${memberRootId}) is not a direct child of its expected parent (${expectedMemberParent}).`
-              );
-            }
-            const crmMeta = await driveGetMeta(accessToken, member.crmFolderId!);
-            if (!crmMeta || crmMeta.trashed || crmMeta.mimeType !== DRIVE_FOLDER_MIME) {
-              throw new DriveFolderRepairError(
-                'DRIVE_FOLDER_REPAIR_REQUIRED',
-                `Canonical CRM folder (${member.crmFolderId}) for ${group.ownerUid} is missing, trashed, or not a folder.`
-              );
-            }
-            if (
-              Array.isArray(crmMeta.parents) &&
-              crmMeta.parents.length > 0 &&
-              !crmMeta.parents.includes(memberRootId)
-            ) {
-              throw new DriveFolderRepairError(
-                'DRIVE_FOLDER_REPAIR_REQUIRED',
-                `Canonical CRM folder (${member.crmFolderId}) is not a child of member folder (${memberRootId}).`
-              );
-            }
-
-            // 1. Resolve lazy canonical collection folder hierarchy inside member's CRM/
-            let collectionParentId = member.crmFolderId!;
-            if (spec.isOtherCollection) {
-              const otherParent = await ensureCanonicalSubfolder({
-                accessToken,
-                storedFolderId: member.otherCollectionsFolderId,
-                name: 'OtherCollections',
-                parentId: member.crmFolderId!,
-                appProps: {
-                  veyloWorkspaceId: workspaceId,
-                  veyloUserId: group.ownerUid,
-                  veyloNodeKey: `member:${group.ownerUid}:crm:OtherCollections`,
-                },
-                nodeLabel: `${group.ownerUid}/CRM/OtherCollections`,
-              });
-              if (otherParent !== member.otherCollectionsFolderId) {
-                await options.repository.setMemberOtherCollectionsFolderId(
-                  workspaceId,
-                  group.ownerUid,
-                  otherParent
-                );
-                member.otherCollectionsFolderId = otherParent;
-              }
-              collectionParentId = otherParent;
-            }
-
-            const colFolderId = await ensureCanonicalSubfolder({
-              accessToken,
-              storedFolderId: existingCol?.collectionFolderId,
-              name: spec.folderName,
-              parentId: collectionParentId,
-              appProps: {
-                veyloWorkspaceId: workspaceId,
-                veyloUserId: group.ownerUid,
-                veyloNodeKey: `member:${group.ownerUid}:crm:${group.module}`,
-              },
-              nodeLabel: `${group.ownerUid}/CRM/${spec.folderName}`,
+            // 0 & 1. Verify/repair canonical member -> CRM -> (OtherCollections) -> Collection -> snapshots & journal
+            const ensured = await ensureCollectionHierarchy({
+              member,
+              module: group.module,
+              existingCol,
             });
-
-            const snapshotsFolderId = await ensureCanonicalSubfolder({
-              accessToken,
-              storedFolderId: existingCol?.snapshotsFolderId,
-              name: 'snapshots',
-              parentId: colFolderId,
-              appProps: {
-                veyloWorkspaceId: workspaceId,
-                veyloUserId: group.ownerUid,
-                veyloNodeKey: `member:${group.ownerUid}:crm:${group.module}:snapshots`,
-              },
-              nodeLabel: `${group.ownerUid}/CRM/${spec.folderName}/snapshots`,
-            });
-
-            const journalFolderId = await ensureCanonicalSubfolder({
-              accessToken,
-              storedFolderId: existingCol?.journalFolderId,
-              name: 'journal',
-              parentId: colFolderId,
-              appProps: {
-                veyloWorkspaceId: workspaceId,
-                veyloUserId: group.ownerUid,
-                veyloNodeKey: `member:${group.ownerUid}:crm:${group.module}:journal`,
-              },
-              nodeLabel: `${group.ownerUid}/CRM/${spec.folderName}/journal`,
-            });
+            const colFolderId = ensured.colFolderId;
+            const snapshotsFolderId = ensured.snapshotsFolderId;
+            const journalFolderId = ensured.journalFolderId;
+            // Refresh member reference in case memberRoot / crm / otherCollections IDs were updated
+            const refreshedMember = memberByUid.get(group.ownerUid) ?? member;
+            const memberRootFolderIdForReg = refreshedMember.memberRootFolderId;
 
             // 2. Read current PostgreSQL records strictly owned by this member (no cross-member sweep)
             const isAdminSingletonOwner =
@@ -1950,6 +2584,50 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
               });
             });
 
+            const resolveExistingTargetFileId = async (
+              storedFileId: string | null | undefined,
+              filename: string,
+              expectedParentId: string
+            ): Promise<string | null> => {
+              if (!storedFileId) return null;
+              const meta = await driveGetMeta(accessToken, storedFileId);
+              if (!meta || meta.trashed) {
+                pushInaccessibleFile({
+                  driveFileId: storedFileId,
+                  filename,
+                  collection: group.module,
+                  subfolderKind: 'crm',
+                  ownerUid: group.ownerUid,
+                  reason: !meta ? 'Google Drive file not found (404)' : 'Google Drive file is trashed',
+                });
+                return null;
+              }
+              if (
+                Array.isArray(meta.parents) &&
+                meta.parents.length > 0 &&
+                !meta.parents.includes(expectedParentId)
+              ) {
+                if (ensured.repairedAny || meta.parents.some((p) => replacedFolderIds.has(p))) {
+                  pushInaccessibleFile({
+                    driveFileId: storedFileId,
+                    filename,
+                    collection: group.module,
+                    subfolderKind: 'crm',
+                    ownerUid: group.ownerUid,
+                    reason: 'Previous parent folder was deleted/replaced',
+                  });
+                  return null;
+                }
+              }
+              return storedFileId;
+            };
+
+            const usableSchemaFileId = await resolveExistingTargetFileId(
+              existingCol?.schemaFileId,
+              'schema.json',
+              colFolderId
+            );
+
             // 3. Build & upload schema.json
             const schemaObj = {
               schemaVersion: spec.schemaVersion,
@@ -1963,7 +2641,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
             const schemaSha = sha256Hex(schemaBytes);
             const schemaFileId = await driveUploadFile({
               accessToken,
-              existingFileId: existingCol?.schemaFileId,
+              existingFileId: usableSchemaFileId,
               parentId: colFolderId,
               filename: 'schema.json',
               contentType: 'application/json',
@@ -1985,7 +2663,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
             await options.repository.registerDriveFile({
               workspaceId,
               ownerUid: group.ownerUid,
-              memberFolderId: member.memberRootFolderId,
+              memberFolderId: memberRootFolderIdForReg,
               parentFolderId: colFolderId,
               subfolderKind: 'crm',
               driveFileId: schemaFileId,
@@ -2053,7 +2731,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
             await options.repository.registerDriveFile({
               workspaceId,
               ownerUid: group.ownerUid,
-              memberFolderId: member.memberRootFolderId,
+              memberFolderId: memberRootFolderIdForReg,
               parentFolderId: snapshotsFolderId,
               subfolderKind: 'crm',
               driveFileId: snapshotFileId,
@@ -2072,15 +2750,77 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
               sha256: pq.sha256,
             });
 
-            // 5. Merge & upload idempotent JSONL change journal (deduplicated by operationId)
+            // 5. Merge & upload idempotent JSONL change journal (deduplicated by operationId; falls back to PG history when prior Drive journal is inaccessible)
+            const usableJournalFileId = await resolveExistingTargetFileId(
+              existingCol?.journalFileId,
+              'changes.jsonl',
+              journalFolderId
+            );
             let existingEntries: Array<Record<string, unknown>> = [];
-            if (existingCol?.journalFileId) {
-              const priorJournalBuf = await driveDownloadBytes(accessToken, existingCol.journalFileId);
+            if (usableJournalFileId) {
+              const priorJournalBuf = await driveDownloadBytes(accessToken, usableJournalFileId);
               if (priorJournalBuf) {
                 existingEntries = parseJsonlEntries(
                   priorJournalBuf.toString('utf8'),
                   `${spec.folderName}/journal/changes.jsonl`
                 );
+              }
+            }
+            if (!usableJournalFileId && existingEntries.length === 0) {
+              const histOpsRes = await options.executor.query<Record<string, unknown>>(
+                isAdminSingletonOwner
+                  ? `SELECT o.*
+                     FROM sync_operations o
+                     LEFT JOIN sync_records r
+                       ON r.workspace_id = o.workspace_id
+                      AND r.module = o.module
+                      AND r.record_id = o.record_id
+                     WHERE o.workspace_id = $1
+                       AND o.module = $2
+                       AND (COALESCE(NULLIF(r.owner_uid, ''), o.actor_uid) = $3 OR COALESCE(NULLIF(r.owner_uid, ''), o.actor_uid, '') = '')
+                     ORDER BY o.seq_no ASC`
+                  : `SELECT o.*
+                     FROM sync_operations o
+                     LEFT JOIN sync_records r
+                       ON r.workspace_id = o.workspace_id
+                      AND r.module = o.module
+                      AND r.record_id = o.record_id
+                     WHERE o.workspace_id = $1
+                       AND o.module = $2
+                       AND COALESCE(NULLIF(r.owner_uid, ''), o.actor_uid) = $3
+                     ORDER BY o.seq_no ASC`,
+                [workspaceId, group.module, group.ownerUid]
+              );
+              for (const hr of histOpsRes.rows) {
+                const parsedPayload = safeParseJsonObject(hr.payload_json);
+                const parsedChanged = Array.isArray(hr.changed_fields_json)
+                  ? hr.changed_fields_json.map(String)
+                  : typeof hr.changed_fields_json === 'string'
+                    ? (() => {
+                        try {
+                          const p = JSON.parse(hr.changed_fields_json);
+                          return Array.isArray(p) ? p.map(String) : [];
+                        } catch {
+                          return [];
+                        }
+                      })()
+                    : [];
+                existingEntries.push({
+                  operationId: String(hr.operation_id),
+                  seqNo: Number(hr.seq_no),
+                  opType: String(hr.op_type),
+                  recordId: String(hr.record_id),
+                  baseRevision: Number(hr.base_revision || 0),
+                  resultingRevision: Number(hr.resulting_revision || 1),
+                  actorUid: String(hr.actor_uid || group.ownerUid),
+                  changedFields: parsedChanged,
+                  timestamp:
+                    hr.server_received_at instanceof Date
+                      ? hr.server_received_at.toISOString()
+                      : String(hr.server_received_at || nowIso),
+                  schemaVersion: Number(hr.schema_version || 2),
+                  payload: parsedPayload,
+                });
               }
             }
             const byOpId = new Map<string, Record<string, unknown>>();
@@ -2111,7 +2851,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
             const journalSha = sha256Hex(journalBytes);
             const journalFileId = await driveUploadFile({
               accessToken,
-              existingFileId: existingCol?.journalFileId,
+              existingFileId: usableJournalFileId,
               parentId: journalFolderId,
               filename: 'changes.jsonl',
               contentType: 'application/x-ndjson',
@@ -2133,7 +2873,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
             await options.repository.registerDriveFile({
               workspaceId,
               ownerUid: group.ownerUid,
-              memberFolderId: member.memberRootFolderId,
+              memberFolderId: memberRootFolderIdForReg,
               parentFolderId: journalFolderId,
               subfolderKind: 'crm',
               driveFileId: journalFileId,
@@ -2213,10 +2953,15 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
               ...manifestBody,
               manifestChecksum,
             };
+            const usableManifestFileId = await resolveExistingTargetFileId(
+              existingCol?.manifestFileId,
+              'manifest.json',
+              colFolderId
+            );
             const manifestBytes = Buffer.from(JSON.stringify(fullManifest, null, 2), 'utf8');
             const manifestFileId = await driveUploadFile({
               accessToken,
-              existingFileId: existingCol?.manifestFileId,
+              existingFileId: usableManifestFileId,
               parentId: colFolderId,
               filename: 'manifest.json',
               contentType: 'application/json',
@@ -2240,7 +2985,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
             await options.repository.registerDriveFile({
               workspaceId,
               ownerUid: group.ownerUid,
-              memberFolderId: member.memberRootFolderId,
+              memberFolderId: memberRootFolderIdForReg,
               parentFolderId: colFolderId,
               subfolderKind: 'crm',
               driveFileId: manifestFileId,
@@ -2432,6 +3177,12 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
               error: safeMsg,
             });
 
+            if (err instanceof DriveFolderRepairError && err.code) {
+              topLevelErrorCode = err.code;
+            } else if (err instanceof DriveIdentityError && err.code) {
+              topLevelErrorCode = err.code;
+            }
+
             if (classified.isAuth) {
               reconnectRequired = true;
               await options.repository
@@ -2491,6 +3242,13 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
             : new Date(String(minRetryRaw)).toISOString()
           : null;
 
+        // Merge any precheck collection failures that weren't already retried inside the group loop
+        for (const [ck, preFail] of collectionPrecheckFailures.entries()) {
+          if (!groups.has(ck)) {
+            failedCollections.push(preFail);
+          }
+        }
+
         const verifiedWorkDone = syncedOpsCount > 0 || collectionsUpdated.length > 0;
         const verifiedAt = failedCollections.length === 0 && verifiedWorkDone
           ? new Date(nowMs()).toISOString()
@@ -2535,7 +3293,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
         );
 
         return {
-          synced: failedCollections.length === 0 && verifiedWorkDone,
+          synced: failedCollections.length === 0 && (verifiedWorkDone || repairedFolders.length > 0),
           workspaceId,
           syncedOpsCount,
           collectionsUpdated,
@@ -2543,7 +3301,13 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
           failedCollections,
           lastSyncedSeqNo: effectiveWatermark,
           verifiedAt,
-          ...(reconnectRequired ? { reconnectRequired: true, errorCode: 'DRIVE_RECONNECT_REQUIRED' } : {}),
+          repairedFolders,
+          inaccessibleFiles,
+          ...(reconnectRequired
+            ? { reconnectRequired: true, errorCode: 'DRIVE_RECONNECT_REQUIRED' }
+            : topLevelErrorCode
+              ? { errorCode: topLevelErrorCode }
+              : {}),
           ...(firstErr ? { errorMessage: firstErr } : {}),
         };
       });

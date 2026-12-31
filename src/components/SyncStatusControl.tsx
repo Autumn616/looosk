@@ -64,6 +64,7 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
   const [open, setOpen] = useState(false);
   const [archivingManual, setArchivingManual] = useState(false);
   const [manualFeedback, setManualFeedback] = useState<{ text: string; isError: boolean } | null>(null);
+  const manualSyncLockRef = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -212,17 +213,31 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
   const Icon = presentation.Icon;
 
   const handleManualArchive = async () => {
+    if (manualSyncLockRef.current || archivingManual) return;
+    manualSyncLockRef.current = true;
     setArchivingManual(true);
-    setManualFeedback(null);
+    setManualFeedback({
+      text: 'Validating Google Drive folders and syncing changes...',
+      isError: false,
+    });
     try {
       const res = await onArchiveNow();
       setManualFeedback({
         text: res.ok
           ? res.message || `Verified backup completed to ${cloudLabel}.`
-          : res.message || 'Archive failed — data remains safely in team sync.',
+          : res.message || 'Drive sync failed — changes remain safely saved in PostgreSQL. Retry when ready.',
         isError: !res.ok,
       });
+    } catch (err) {
+      setManualFeedback({
+        text:
+          err instanceof Error && err.message
+            ? err.message
+            : 'Unable to complete Drive sync right now. Changes remain safely saved in PostgreSQL.',
+        isError: true,
+      });
     } finally {
+      manualSyncLockRef.current = false;
       setArchivingManual(false);
     }
   };

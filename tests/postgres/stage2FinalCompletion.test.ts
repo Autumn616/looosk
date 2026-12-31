@@ -495,6 +495,24 @@ describe('Stage 2 Final Completion & Verification Regressions', () => {
       accessStatus: 'active',
     });
 
+    const folderIds = [
+      'drv_root', 'drv_ws', 'drv_members',
+      'drv_owner_root', 'drv_owner_crm', 'drv_owner_other', 'drv_owner_imports', 'drv_owner_att', 'drv_owner_exp', 'drv_owner_docs',
+      'drv_staff_root', 'drv_staff_crm', 'drv_staff_other', 'drv_staff_imports', 'drv_staff_att', 'drv_staff_exp', 'drv_staff_docs',
+      'drv_staff2_root', 'drv_staff2_crm', 'drv_staff2_other', 'drv_staff2_imports', 'drv_staff2_att', 'drv_staff2_exp', 'drv_staff2_docs'
+    ];
+    for (const fid of folderIds) {
+      mockDrive.nodes.set(fid, {
+        id: fid,
+        name: fid.includes('att') ? 'Attachments' : fid,
+        mimeType: 'application/vnd.google-apps.folder',
+        parents: ['drv_members'],
+        trashed: false,
+        bytes: Buffer.from(''),
+        appProperties: {},
+      });
+    }
+
     const syncHub = createPostgresSyncHub(executor);
     const baseSse = createSyncSseBroker();
     const publishedOps: SyncOperationRecord[] = [];
