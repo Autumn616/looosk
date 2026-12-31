@@ -8,6 +8,10 @@ import {
   type DriveIdentityRegistry,
 } from './driveIdentityRegistry.ts';
 import {
+  resolveDrivePersistenceIdleConfig,
+  resolveStage2CacheEvictionEnabled,
+} from './drivePersistenceConfig.ts';
+import {
   type ParquetCodecName,
   type ParquetColumnSchema,
   type ParquetRow,
@@ -264,6 +268,9 @@ export interface Stage2SchedulerTelemetry {
   lastCycleSucceededAt: string | null;
   lastCycleFailedAt: string | null;
   lastCycleErrorCode: string | null;
+  autoCacheEvictionEnabled: boolean;
+  lastCacheReleaseFailedAt: string | null;
+  lastCacheReleaseErrorCode: string | null;
 }
 
 export interface Stage2DriveSyncStatus {
@@ -399,6 +406,31 @@ export interface Stage2DrivePullResult {
   errorMessage?: string;
 }
 
+export interface CacheReleaseResult {
+  released: boolean;
+  workspaceId: string;
+  releasedOpsCount: number;
+  releasedRecordsCount: number;
+  verifiedCollectionsCount?: number;
+  reason?: string;
+  detail?: string;
+  missingCollections?: string[];
+  unverifiedCollections?: string[];
+}
+
+export interface WorkspaceHydrationResult {
+  wasCacheReleased: boolean;
+  hydrated: boolean;
+  scope: 'none' | 'workspace' | 'member_and_shared';
+  workspaceHydrationComplete: boolean;
+  hydrationStatus: 'idle' | 'pending' | 'partial' | 'complete' | 'failed';
+  restoredCount: number;
+  pendingTasksCount: number;
+  failedTasksCount: number;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
 interface DriveApiNode {
   id: string;
   name?: string;
@@ -427,6 +459,10 @@ export interface Stage2DriveSyncEngineOptions {
   pollIntervalMs?: number;
   syncLeaseMs?: number;
   maxRetryAttempts?: number;
+  /** Verified inactivity threshold before releasing temporary PG CRM cache rows (default: 4h / VEYLO_DRIVE_PERSISTENCE_IDLE_MINUTES). */
+  idleCacheReleaseMs?: number;
+  /** Feature flag for automatic background cache eviction after verified inactivity (default: false / VEYLO_STAGE2_CACHE_EVICTION_ENABLED). */
+  autoCacheEvictionEnabled?: boolean;
   workerId?: string;
   withDistributedLock?: <T>(key: string, fn: () => Promise<T>) => Promise<T>;
   redisLock?: {
@@ -611,6 +647,12 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
   const pollIntervalMs = Math.max(2_000, options.pollIntervalMs ?? 30_000);
   const syncLeaseMs = Math.max(5_000, options.syncLeaseMs ?? DEFAULT_STAGE2_SYNC_LEASE_MS);
   const maxRetryAttempts = Math.max(1, options.maxRetryAttempts ?? DEFAULT_STAGE2_MAX_RETRY_ATTEMPTS);
+  const defaultIdleCacheReleaseMs = Math.max(
+    1,
+    options.idleCacheReleaseMs ?? resolveDrivePersistenceIdleConfig().idleMs
+  );
+  const autoCacheEvictionEnabled =
+    options.autoCacheEvictionEnabled ?? resolveStage2CacheEvictionEnabled();
   const workerId =
     options.workerId ||
     `s2_${process.pid}_${crypto.randomBytes(6).toString('hex')}`;
@@ -621,6 +663,8 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
   let lastCycleSucceededAt: string | null = null;
   let lastCycleFailedAt: string | null = null;
   let lastCycleErrorCode: string | null = null;
+  let lastCacheReleaseFailedAt: string | null = null;
+  let lastCacheReleaseErrorCode: string | null = null;
 
   const sanitizeCycleErrorCode = (raw: unknown): string => {
     const candidate = String(raw ?? '')
@@ -4469,6 +4513,1108 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
         lastCycleSucceededAt,
         lastCycleFailedAt,
         lastCycleErrorCode,
+        autoCacheEvictionEnabled,
+        lastCacheReleaseFailedAt,
+        lastCacheReleaseErrorCode,
+      };
+    },
+
+    async listWorkspacesEligibleForCacheRelease(
+      limit = 20,
+      idleMs = defaultIdleCacheReleaseMs
+    ): Promise<string[]> {
+      const cutoffIso = new Date(nowMs() - Math.max(1, idleMs)).toISOString();
+      const res = await options.executor.query<{ workspace_id: string }>(
+        `SELECT s.workspace_id
+         FROM sync_workspace_state s
+         INNER JOIN workspace_drive_connections c ON c.workspace_id = s.workspace_id
+         WHERE c.connection_status IN ('ready', 'connected')
+           AND s.drive_sync_status = 'synced'
+           AND COALESCE(s.archival_status, 'idle') = 'idle'
+           AND COALESCE(s.hydration_status, 'idle') IN ('idle', 'complete')
+           AND s.last_accepted_seq_no > 0
+           AND s.drive_last_synced_seq >= s.last_accepted_seq_no
+           AND s.last_verified_at IS NOT NULL
+           AND s.last_accepted_change_at IS NOT NULL
+           AND GREATEST(s.last_accepted_change_at, COALESCE(s.last_hydrated_at, s.last_accepted_change_at)) <= $1::timestamptz
+         ORDER BY GREATEST(s.last_accepted_change_at, COALESCE(s.last_hydrated_at, s.last_accepted_change_at)) ASC
+         LIMIT $2`,
+        [cutoffIso, Math.max(1, Math.min(100, limit))]
+      );
+      return res.rows.map((r) => String(r.workspace_id));
+    },
+
+    async releaseInactiveSyncedCache(params: {
+      workspaceId: string;
+      idleMs?: number;
+      verifyDriveFiles?: boolean;
+    }): Promise<CacheReleaseResult> {
+      const { workspaceId } = params;
+      const effectiveIdleMs = Math.max(1, params.idleMs ?? defaultIdleCacheReleaseMs);
+      const shouldVerifyDrive = params.verifyDriveFiles !== false;
+
+      const isCanonicalDriveId = (
+        value: string | null | undefined,
+        ownerUid: string
+      ): value is string => {
+        if (!value || typeof value !== 'string') return false;
+        const trimmed = value.trim();
+        if (!trimmed || trimmed.includes('/') || /\s/.test(trimmed)) return false;
+        if (trimmed === workspaceId || trimmed === ownerUid) return false;
+        if (/^(fake|mock|placeholder|synthetic|temp)_/i.test(trimmed)) return false;
+        return true;
+      };
+
+      const checkDbEligibility = async (
+        runner: { query: PostgresExecutor['query'] },
+        lockForUpdate: boolean
+      ): Promise<
+        | {
+            ok: false;
+            result: CacheReleaseResult;
+          }
+        | {
+            ok: true;
+            lastSynced: number;
+            lastAccepted: number;
+            requiredCols: WorkspaceDriveCollectionSyncRecord[];
+            requiredKeys: string[];
+          }
+      > => {
+        const stateRes = await runner.query<{
+          drive_sync_status: string;
+          archival_status: string;
+          hydration_status: string | null;
+          last_accepted_seq_no: string | number;
+          drive_last_synced_seq: string | number;
+          last_accepted_change_at: Date | string | null;
+          last_hydrated_at: Date | string | null;
+          last_verified_at: Date | string | null;
+        }>(
+          `SELECT drive_sync_status, archival_status, hydration_status,
+                  last_accepted_seq_no, drive_last_synced_seq,
+                  last_accepted_change_at, last_hydrated_at, last_verified_at
+           FROM sync_workspace_state
+           WHERE workspace_id = $1${lockForUpdate ? ' FOR UPDATE' : ''}`,
+          [workspaceId]
+        );
+        const state = stateRes.rows[0];
+        if (!state) {
+          return {
+            ok: false,
+            result: { released: false, workspaceId, releasedOpsCount: 0, releasedRecordsCount: 0, reason: 'no_state' },
+          };
+        }
+        if (state.archival_status === 'cache_released') {
+          return {
+            ok: false,
+            result: { released: false, workspaceId, releasedOpsCount: 0, releasedRecordsCount: 0, reason: 'already_released' },
+          };
+        }
+        const hydrationStatus = state.hydration_status || 'idle';
+        if (hydrationStatus === 'pending' || hydrationStatus === 'partial' || hydrationStatus === 'failed') {
+          return {
+            ok: false,
+            result: {
+              released: false,
+              workspaceId,
+              releasedOpsCount: 0,
+              releasedRecordsCount: 0,
+              reason: 'hydration_incomplete',
+              detail: `Workspace hydration status is '${hydrationStatus}'.`,
+            },
+          };
+        }
+        if (state.drive_sync_status !== 'synced' || !state.last_verified_at) {
+          return {
+            ok: false,
+            result: { released: false, workspaceId, releasedOpsCount: 0, releasedRecordsCount: 0, reason: 'not_verified_synced' },
+          };
+        }
+        const lastAccepted = Number(state.last_accepted_seq_no || 0);
+        const lastSynced = Number(state.drive_last_synced_seq || 0);
+        if (lastAccepted <= 0 || lastSynced < lastAccepted) {
+          return {
+            ok: false,
+            result: { released: false, workspaceId, releasedOpsCount: 0, releasedRecordsCount: 0, reason: 'unsynced_seq' },
+          };
+        }
+        const lastChangeMs = state.last_accepted_change_at
+          ? new Date(state.last_accepted_change_at).getTime()
+          : NaN;
+        const lastHydratedMs = state.last_hydrated_at
+          ? new Date(state.last_hydrated_at).getTime()
+          : 0;
+        const effectiveLastActivityMs = Number.isFinite(lastChangeMs)
+          ? Math.max(lastChangeMs, Number.isFinite(lastHydratedMs) ? lastHydratedMs : 0)
+          : NaN;
+        if (!Number.isFinite(effectiveLastActivityMs) || nowMs() - effectiveLastActivityMs < effectiveIdleMs) {
+          return {
+            ok: false,
+            result: {
+              released: false,
+              workspaceId,
+              releasedOpsCount: 0,
+              releasedRecordsCount: 0,
+              reason: lastHydratedMs > lastChangeMs ? 'restoration_cooldown_active' : 'not_idle_long_enough',
+            },
+          };
+        }
+
+        // Never release if ANY operation is pending, syncing, failed, unverified, or above watermark
+        const unsyncedOpsRes = await runner.query<{ cnt: string | number; bad_status: string | null }>(
+          `SELECT COUNT(*)::int AS cnt,
+                  MIN(CASE
+                    WHEN COALESCE(drive_sync_status, 'pending') <> 'synced' THEN COALESCE(drive_sync_status, 'pending')
+                    WHEN drive_verified_at IS NULL THEN 'unverified'
+                    WHEN seq_no > $2 THEN 'above_watermark'
+                    ELSE NULL
+                  END) AS bad_status
+           FROM sync_operations
+           WHERE workspace_id = $1
+             AND (
+               COALESCE(drive_sync_status, 'pending') <> 'synced'
+               OR drive_verified_at IS NULL
+               OR seq_no > $2
+             )`,
+          [workspaceId, lastSynced]
+        );
+        if (Number(unsyncedOpsRes.rows[0]?.cnt ?? 0) > 0) {
+          const badStatus = unsyncedOpsRes.rows[0]?.bad_status || 'unsynced';
+          return {
+            ok: false,
+            result: {
+              released: false,
+              workspaceId,
+              releasedOpsCount: 0,
+              releasedRecordsCount: 0,
+              reason: 'unsynced_operations_present',
+              detail: `Found unsynced or unverified operations (${badStatus}).`,
+            },
+          };
+        }
+
+        // Never release if ANY sync_records row is newer than the verified watermark
+        const newerRecsRes = await runner.query<{ cnt: string | number }>(
+          `SELECT COUNT(*)::int AS cnt
+           FROM sync_records
+           WHERE workspace_id = $1 AND last_seq_no > $2`,
+          [workspaceId, lastSynced]
+        );
+        if (Number(newerRecsRes.rows[0]?.cnt ?? 0) > 0) {
+          return {
+            ok: false,
+            result: {
+              released: false,
+              workspaceId,
+              releasedOpsCount: 0,
+              releasedRecordsCount: 0,
+              reason: 'records_newer_than_watermark',
+            },
+          };
+        }
+
+        // Resolve fallback admin owner for workspace singleton modules using the active runner/tx
+        // (never call options.repository inside a transaction callback to avoid single-connection deadlocks)
+        const connRes = await runner.query<{
+          connection_status: string;
+          connected_by_user_id: string | null;
+        }>(
+          `SELECT connection_status, connected_by_user_id
+           FROM workspace_drive_connections
+           WHERE workspace_id = $1`,
+          [workspaceId]
+        );
+        const connRow = connRes.rows[0];
+        if (!connRow || (connRow.connection_status !== 'ready' && connRow.connection_status !== 'connected')) {
+          return {
+            ok: false,
+            result: { released: false, workspaceId, releasedOpsCount: 0, releasedRecordsCount: 0, reason: 'drive_connection_not_ready' },
+          };
+        }
+        const memberFoldersRes = await runner.query<{
+          user_id: string;
+          member_role: string;
+          crm_folder_id: string | null;
+        }>(
+          `SELECT user_id, member_role, crm_folder_id
+           FROM workspace_member_drive_folders
+           WHERE workspace_id = $1 AND access_status <> 'revoked'`,
+          [workspaceId]
+        );
+        const memberByUid = new Map(memberFoldersRes.rows.map((m) => [String(m.user_id), m]));
+        const fallbackAdminUid =
+          (connRow.connected_by_user_id && memberByUid.get(String(connRow.connected_by_user_id))?.user_id) ||
+          memberFoldersRes.rows.find((m) => m.member_role === 'company_admin' && m.crm_folder_id)?.user_id ||
+          '';
+
+        // Build complete required collection set from collection registry + sync_records + sync_operations
+        const colSyncRowsRes = await runner.query<Record<string, unknown>>(
+          `SELECT * FROM workspace_drive_collection_sync WHERE workspace_id = $1`,
+          [workspaceId]
+        );
+        const colSyncByKey = new Map<string, WorkspaceDriveCollectionSyncRecord>();
+        for (const r of colSyncRowsRes.rows) {
+          const ownerUid = String(r.owner_uid || '');
+          const collectionName = String(r.collection_name || '');
+          if (!ownerUid || !collectionName) continue;
+          colSyncByKey.set(`${ownerUid}::${collectionName}`, {
+            workspaceId: String(r.workspace_id || workspaceId),
+            ownerUid,
+            collectionName,
+            collectionFolderId: r.collection_folder_id ? String(r.collection_folder_id) : null,
+            snapshotsFolderId: r.snapshots_folder_id ? String(r.snapshots_folder_id) : null,
+            journalFolderId: r.journal_folder_id ? String(r.journal_folder_id) : null,
+            manifestFileId: r.manifest_file_id ? String(r.manifest_file_id) : null,
+            schemaFileId: r.schema_file_id ? String(r.schema_file_id) : null,
+            latestSnapshotFileId: r.latest_snapshot_file_id ? String(r.latest_snapshot_file_id) : null,
+            latestSnapshotFilename: r.latest_snapshot_filename ? String(r.latest_snapshot_filename) : null,
+            latestSnapshotVersion: Number(r.latest_snapshot_version || 0),
+            latestSnapshotSha256: r.latest_snapshot_sha256 ? String(r.latest_snapshot_sha256) : null,
+            latestSnapshotCodec: r.latest_snapshot_codec ? String(r.latest_snapshot_codec) : null,
+            latestRecordCount: Number(r.latest_record_count || 0),
+            previousSnapshots: Array.isArray(r.previous_snapshots_json)
+              ? (r.previous_snapshots_json as WorkspaceDriveCollectionSyncRecord['previousSnapshots'])
+              : [],
+            journalFileId: r.journal_file_id ? String(r.journal_file_id) : null,
+            lastSyncedSeq: Number(r.last_synced_seq || 0),
+            schemaVersion: Number(r.schema_version || 1),
+            syncStatus: String(r.sync_status || 'pending') as WorkspaceDriveCollectionSyncRecord['syncStatus'],
+            attemptCount: Number(r.attempt_count || 0),
+            nextRetryAt: r.next_retry_at ? new Date(String(r.next_retry_at)).toISOString() : null,
+            lastError: r.last_error ? String(r.last_error) : null,
+            lastVerifiedAt: r.last_verified_at ? new Date(String(r.last_verified_at)).toISOString() : null,
+            updatedAt: r.updated_at ? new Date(String(r.updated_at)).toISOString() : new Date(nowMs()).toISOString(),
+          });
+        }
+
+        const recAggRes = await runner.query<{
+          owner_uid: string | null;
+          module: string;
+          max_seq: string | number | null;
+        }>(
+          `SELECT owner_uid, module, MAX(last_seq_no) AS max_seq
+           FROM sync_records
+           WHERE workspace_id = $1
+           GROUP BY owner_uid, module`,
+          [workspaceId]
+        );
+        const opAggRes = await runner.query<{
+          actor_uid: string | null;
+          module: string;
+          max_seq: string | number | null;
+        }>(
+          `SELECT actor_uid, module, MAX(seq_no) AS max_seq
+           FROM sync_operations
+           WHERE workspace_id = $1
+           GROUP BY actor_uid, module`,
+          [workspaceId]
+        );
+
+        const requiredMaxSeqByKey = new Map<string, number>();
+        for (const key of colSyncByKey.keys()) {
+          requiredMaxSeqByKey.set(key, 0);
+        }
+        const mergeRequiredKey = (rawOwner: string | null, rawModule: string, seq: number) => {
+          const mod = String(rawModule || '').trim();
+          if (!mod) return;
+          const cleanOwner = rawOwner ? String(rawOwner).trim() : '';
+          const resolvedOwner =
+            cleanOwner || (WORKSPACE_SINGLETON_MODULES.has(mod) ? fallbackAdminUid : '');
+          if (!resolvedOwner) {
+            requiredMaxSeqByKey.set(`__missing_owner__::${mod}`, Math.max(requiredMaxSeqByKey.get(`__missing_owner__::${mod}`) ?? 0, seq));
+            return;
+          }
+          const k = `${resolvedOwner}::${mod}`;
+          requiredMaxSeqByKey.set(k, Math.max(requiredMaxSeqByKey.get(k) ?? 0, seq));
+        };
+
+        for (const r of recAggRes.rows) {
+          mergeRequiredKey(r.owner_uid, r.module, Number(r.max_seq || 0));
+        }
+        for (const o of opAggRes.rows) {
+          // Only add operation actor keys when no collection_sync already tracks this module under an owner
+          const mod = String(o.module || '').trim();
+          if (!mod) continue;
+          const hasExistingModForSameSeq = Array.from(colSyncByKey.values()).some(
+            (c) => c.collectionName === mod && c.lastSyncedSeq >= Number(o.max_seq || 0)
+          );
+          if (!hasExistingModForSameSeq) {
+            mergeRequiredKey(o.actor_uid, mod, Number(o.max_seq || 0));
+          }
+        }
+
+        // Authoritative secondary registries: catch collections missing from ALL THREE of
+        // workspace_drive_collection_sync, sync_records, and sync_operations.
+        const driveFilesRes = await runner.query<{
+          owner_uid: string;
+          source_category: string;
+        }>(
+          `SELECT DISTINCT owner_uid, source_category
+           FROM workspace_drive_files
+           WHERE workspace_id = $1
+             AND (
+               source_category LIKE 'crm_manifest_%'
+               OR source_category LIKE 'crm_parquet_%'
+               OR source_category LIKE 'crm_journal_%'
+               OR source_category LIKE 'crm_schema_%'
+             )`,
+          [workspaceId]
+        );
+        for (const df of driveFilesRes.rows) {
+          const cat = String(df.source_category || '');
+          const mod = cat.replace(/^crm_(manifest|parquet|journal|schema)_/, '').trim();
+          if (mod) {
+            mergeRequiredKey(df.owner_uid, mod, 0);
+          }
+        }
+
+        const prevTasksRes = await runner.query<{
+          owner_uid: string;
+          collection_name: string;
+        }>(
+          `SELECT owner_uid, collection_name
+           FROM workspace_drive_restoration_tasks
+           WHERE workspace_id = $1`,
+          [workspaceId]
+        );
+        for (const pt of prevTasksRes.rows) {
+          mergeRequiredKey(pt.owner_uid, pt.collection_name, 0);
+        }
+
+        const folderIdsRes = await runner.query<{
+          owner_uid: string | null;
+          folder_key: string;
+        }>(
+          `SELECT owner_uid, folder_key
+           FROM workspace_drive_folder_identities
+           WHERE workspace_id = $1
+             AND folder_key LIKE 'member:%:crm:%'`,
+          [workspaceId]
+        );
+        for (const fi of folderIdsRes.rows) {
+          const m = String(fi.folder_key || '').match(/^member:([^:]+):crm:(.+)$/);
+          if (!m) continue;
+          const uid = fi.owner_uid ? String(fi.owner_uid) : m[1];
+          const mod = m[2].trim();
+          if (!mod || mod === 'OtherCollections') continue;
+          mergeRequiredKey(uid, mod, 0);
+        }
+
+        if (requiredMaxSeqByKey.size === 0) {
+          return {
+            ok: false,
+            result: {
+              released: false,
+              workspaceId,
+              releasedOpsCount: 0,
+              releasedRecordsCount: 0,
+              reason: 'no_verified_drive_snapshot',
+              detail: 'No tracked collections exist for this workspace.',
+            },
+          };
+        }
+
+        const missingCollections: string[] = [];
+        const unverifiedCollections: string[] = [];
+        const requiredCols: WorkspaceDriveCollectionSyncRecord[] = [];
+
+        for (const [key, reqMaxSeq] of requiredMaxSeqByKey.entries()) {
+          const col = colSyncByKey.get(key);
+          if (!col) {
+            missingCollections.push(key);
+            continue;
+          }
+          if (
+            col.syncStatus !== 'synced' ||
+            !col.lastVerifiedAt ||
+            col.latestSnapshotVersion < 1 ||
+            !col.latestSnapshotSha256 ||
+            col.lastSyncedSeq < reqMaxSeq ||
+            !isCanonicalDriveId(col.manifestFileId, col.ownerUid) ||
+            !isCanonicalDriveId(col.latestSnapshotFileId, col.ownerUid) ||
+            (col.journalFileId && !isCanonicalDriveId(col.journalFileId, col.ownerUid)) ||
+            (col.schemaFileId && !isCanonicalDriveId(col.schemaFileId, col.ownerUid))
+          ) {
+            unverifiedCollections.push(key);
+            continue;
+          }
+          requiredCols.push(col);
+        }
+
+        if (missingCollections.length > 0) {
+          return {
+            ok: false,
+            result: {
+              released: false,
+              workspaceId,
+              releasedOpsCount: 0,
+              releasedRecordsCount: 0,
+              reason: 'missing_required_collection_snapshot',
+              detail: `Missing Drive persistence metadata for ${missingCollections.length} collection(s).`,
+              missingCollections,
+            },
+          };
+        }
+        if (unverifiedCollections.length > 0) {
+          return {
+            ok: false,
+            result: {
+              released: false,
+              workspaceId,
+              releasedOpsCount: 0,
+              releasedRecordsCount: 0,
+              reason: 'unverified_collections_present',
+              detail: `${unverifiedCollections.length} collection(s) are pending, syncing, failed, unverified, or behind watermark.`,
+              unverifiedCollections,
+            },
+          };
+        }
+
+        return {
+          ok: true,
+          lastSynced,
+          lastAccepted,
+          requiredCols,
+          requiredKeys: Array.from(requiredMaxSeqByKey.keys()),
+        };
+      };
+
+      const lockOutcome = await withWorkspaceLock(workspaceId, async () => {
+        // Phase 1: DB pre-check without holding FOR UPDATE during Drive HTTP verification
+        const preCheck = await checkDbEligibility(options.executor, false);
+        if (!preCheck.ok) {
+          return preCheck.result;
+        }
+
+        // Phase 1b: Cross-check authoritative Firestore drive_folders registry so a collection
+        // omitted from ALL PostgreSQL tables still blocks premature cache release.
+        if (options.identityRegistry) {
+          const fsFolders = await options.identityRegistry
+            .listWorkspaceFolderIdentities(workspaceId)
+            .catch(() => null);
+          if (fsFolders === null) {
+            return {
+              released: false,
+              workspaceId,
+              releasedOpsCount: 0,
+              releasedRecordsCount: 0,
+              reason: 'firestore_identity_registry_unavailable',
+              detail: 'Unable to verify required collection set against authoritative Firestore drive_folders registry.',
+            };
+          }
+          const knownKeys = new Set(preCheck.requiredKeys);
+          const missingFromPg: string[] = [];
+          for (const rec of fsFolders) {
+            const m = String(rec.folderKey || '').match(/^member:([^:]+):crm:(.+)$/);
+            if (!m) continue;
+            const uid = rec.ownerUid || m[1];
+            const mod = m[2].trim();
+            if (!mod || mod === 'OtherCollections') continue;
+            const key = `${uid}::${mod}`;
+            if (!knownKeys.has(key)) {
+              missingFromPg.push(key);
+            }
+          }
+          if (missingFromPg.length > 0) {
+            return {
+              released: false,
+              workspaceId,
+              releasedOpsCount: 0,
+              releasedRecordsCount: 0,
+              reason: 'missing_required_collection_snapshot',
+              detail: `Authoritative Firestore registry contains ${missingFromPg.length} collection(s) missing from PostgreSQL sync metadata.`,
+              missingCollections: missingFromPg,
+            };
+          }
+        }
+
+        // Phase 2: Verify every required collection's manifest, snapshot, journal, and schema files on Google Drive
+        if (shouldVerifyDrive) {
+          let accessToken: string;
+          try {
+            const tok = await options.getAccessToken(workspaceId);
+            accessToken = tok.accessToken;
+          } catch (err) {
+            return {
+              released: false,
+              workspaceId,
+              releasedOpsCount: 0,
+              releasedRecordsCount: 0,
+              reason: 'drive_token_unavailable',
+              detail: err instanceof Error ? err.message : String(err),
+            };
+          }
+
+          const checkDriveNode = async (p: {
+            fileId: string;
+            ownerUid: string;
+            expectedParentFolderId?: string | null;
+            label: string;
+          }): Promise<string | null> => {
+            const meta = await driveGetMeta(accessToken, p.fileId);
+            if (!meta || meta.trashed) {
+              return `${p.label} is missing or trashed on Google Drive (${p.fileId}).`;
+            }
+            if (
+              p.expectedParentFolderId &&
+              Array.isArray(meta.parents) &&
+              meta.parents.length > 0 &&
+              !meta.parents.includes(p.expectedParentFolderId)
+            ) {
+              return `${p.label} is outside its expected parent folder.`;
+            }
+            if (meta.appProperties?.veyloWorkspaceId && meta.appProperties.veyloWorkspaceId !== workspaceId) {
+              return `${p.label} workspace metadata mismatch.`;
+            }
+            if (meta.appProperties?.veyloOwnerUid && meta.appProperties.veyloOwnerUid !== p.ownerUid) {
+              return `${p.label} owner metadata mismatch.`;
+            }
+            return null;
+          };
+
+          for (const col of preCheck.requiredCols) {
+            const key = `${col.ownerUid}::${col.collectionName}`;
+            const manifestErr = await checkDriveNode({
+              fileId: col.manifestFileId!,
+              ownerUid: col.ownerUid,
+              expectedParentFolderId: col.collectionFolderId,
+              label: `${key} manifest`,
+            });
+            if (manifestErr) {
+              return {
+                released: false,
+                workspaceId,
+                releasedOpsCount: 0,
+                releasedRecordsCount: 0,
+                reason: 'drive_file_missing_or_trashed',
+                detail: manifestErr,
+                unverifiedCollections: [key],
+              };
+            }
+
+            const snapErr = await checkDriveNode({
+              fileId: col.latestSnapshotFileId!,
+              ownerUid: col.ownerUid,
+              expectedParentFolderId: col.snapshotsFolderId,
+              label: `${key} snapshot`,
+            });
+            if (snapErr) {
+              return {
+                released: false,
+                workspaceId,
+                releasedOpsCount: 0,
+                releasedRecordsCount: 0,
+                reason: 'drive_file_missing_or_trashed',
+                detail: snapErr,
+                unverifiedCollections: [key],
+              };
+            }
+
+            if (col.journalFileId) {
+              const jErr = await checkDriveNode({
+                fileId: col.journalFileId,
+                ownerUid: col.ownerUid,
+                expectedParentFolderId: col.journalFolderId,
+                label: `${key} journal`,
+              });
+              if (jErr) {
+                return {
+                  released: false,
+                  workspaceId,
+                  releasedOpsCount: 0,
+                  releasedRecordsCount: 0,
+                  reason: 'drive_file_missing_or_trashed',
+                  detail: jErr,
+                  unverifiedCollections: [key],
+                };
+              }
+            }
+
+            if (col.schemaFileId) {
+              const sErr = await checkDriveNode({
+                fileId: col.schemaFileId,
+                ownerUid: col.ownerUid,
+                expectedParentFolderId: col.collectionFolderId,
+                label: `${key} schema`,
+              });
+              if (sErr) {
+                return {
+                  released: false,
+                  workspaceId,
+                  releasedOpsCount: 0,
+                  releasedRecordsCount: 0,
+                  reason: 'drive_file_missing_or_trashed',
+                  detail: sErr,
+                  unverifiedCollections: [key],
+                };
+              }
+            }
+
+            // Verify manifest JSON checksum & consistency with DB snapshot/journal pointers
+            const manifestBuf = await driveDownloadBytes(accessToken, col.manifestFileId!);
+            if (!manifestBuf) {
+              return {
+                released: false,
+                workspaceId,
+                releasedOpsCount: 0,
+                releasedRecordsCount: 0,
+                reason: 'manifest_verification_failed',
+                detail: `Unable to read manifest bytes for ${key}.`,
+                unverifiedCollections: [key],
+              };
+            }
+            let manifest: Stage2CollectionManifest;
+            try {
+              manifest = JSON.parse(manifestBuf.toString('utf8')) as Stage2CollectionManifest;
+            } catch {
+              return {
+                released: false,
+                workspaceId,
+                releasedOpsCount: 0,
+                releasedRecordsCount: 0,
+                reason: 'manifest_verification_failed',
+                detail: `Invalid manifest JSON for ${key}.`,
+                unverifiedCollections: [key],
+              };
+            }
+            const { manifestChecksum, ...manifestBody } = manifest;
+            if (!manifestChecksum || sha256Hex(JSON.stringify(manifestBody)) !== manifestChecksum) {
+              return {
+                released: false,
+                workspaceId,
+                releasedOpsCount: 0,
+                releasedRecordsCount: 0,
+                reason: 'manifest_verification_failed',
+                detail: `Manifest checksum mismatch for ${key}.`,
+                unverifiedCollections: [key],
+              };
+            }
+            if (
+              manifest.workspaceId !== workspaceId ||
+              manifest.ownerUid !== col.ownerUid ||
+              manifest.collection !== col.collectionName ||
+              manifest.latestSnapshot?.driveFileId !== col.latestSnapshotFileId ||
+              manifest.latestSnapshot?.sha256Checksum !== col.latestSnapshotSha256 ||
+              (col.journalFileId && manifest.journal?.driveFileId !== col.journalFileId)
+            ) {
+              return {
+                released: false,
+                workspaceId,
+                releasedOpsCount: 0,
+                releasedRecordsCount: 0,
+                reason: 'manifest_consistency_mismatch',
+                detail: `Manifest pointers do not match PostgreSQL registry for ${key}.`,
+                unverifiedCollections: [key],
+              };
+            }
+          }
+        }
+
+        // Phase 3: Atomic FOR UPDATE recheck + cleanup + restoration task seeding
+        return options.executor.transaction(async (tx) => {
+          const finalCheck = await checkDbEligibility(tx, true);
+          if (!finalCheck.ok) {
+            return finalCheck.result;
+          }
+
+          const delOps = await tx.query(
+            `DELETE FROM sync_operations
+             WHERE workspace_id = $1
+               AND seq_no <= $2
+               AND drive_sync_status = 'synced'
+               AND drive_verified_at IS NOT NULL`,
+            [workspaceId, finalCheck.lastSynced]
+          );
+          const delRecs = await tx.query(
+            `DELETE FROM sync_records
+             WHERE workspace_id = $1
+               AND last_seq_no <= $2`,
+            [workspaceId, finalCheck.lastSynced]
+          );
+
+          // Seed per-(owner_uid, collection_name) pending restoration tasks for exact tracking
+          for (const col of finalCheck.requiredCols) {
+            await tx.query(
+              `INSERT INTO workspace_drive_restoration_tasks (
+                 workspace_id, owner_uid, collection_name, status,
+                 restored_watermark, restored_count, last_error, verified_at, updated_at
+               ) VALUES ($1, $2, $3, 'pending', 0, 0, NULL, NULL, NOW())
+               ON CONFLICT (workspace_id, owner_uid, collection_name)
+               DO UPDATE SET
+                 status = 'pending',
+                 restored_watermark = 0,
+                 restored_count = 0,
+                 last_error = NULL,
+                 verified_at = NULL,
+                 updated_at = NOW()`,
+              [workspaceId, col.ownerUid, col.collectionName]
+            );
+          }
+
+          // Mark cache released WITHOUT altering last_accepted_change_at or Drive watermarks
+          await tx.query(
+            `UPDATE sync_workspace_state
+             SET archival_status = 'cache_released',
+                 hydration_status = 'pending',
+                 hydrated_watermark = 0,
+                 hydration_last_error = NULL,
+                 archive_due_at = NULL,
+                 dirty_since_at = NULL,
+                 updated_at = NOW()
+             WHERE workspace_id = $1`,
+            [workspaceId]
+          );
+
+          return {
+            released: true,
+            workspaceId,
+            releasedOpsCount: delOps.rowCount ?? 0,
+            releasedRecordsCount: delRecs.rowCount ?? 0,
+            verifiedCollectionsCount: finalCheck.requiredCols.length,
+          };
+        });
+      });
+
+      if (!lockOutcome.acquired || !lockOutcome.result) {
+        return { released: false, workspaceId, releasedOpsCount: 0, releasedRecordsCount: 0, reason: 'lock_busy' };
+      }
+      return lockOutcome.result;
+    },
+
+    async ensureWorkspaceHydratedFromDrive(params: {
+      workspaceId: string;
+      actorUid: string;
+      actorRole?: string;
+      isMaster?: boolean;
+      forceRefresh?: boolean;
+    }): Promise<WorkspaceHydrationResult> {
+      const isAdmin =
+        Boolean(params.isMaster) ||
+        params.actorRole === 'master_admin' ||
+        params.actorRole === 'company_admin';
+      const nowIso = new Date(nowMs()).toISOString();
+
+      const stateRes = await options.executor.query<{
+        archival_status: string;
+        hydration_status: string | null;
+        drive_last_synced_seq: string | number | null;
+      }>(
+        `SELECT archival_status, hydration_status, drive_last_synced_seq
+         FROM sync_workspace_state
+         WHERE workspace_id = $1`,
+        [params.workspaceId]
+      );
+      const stateRow = stateRes.rows[0];
+      if (!stateRow) {
+        return {
+          wasCacheReleased: false,
+          hydrated: false,
+          scope: 'none',
+          workspaceHydrationComplete: true,
+          hydrationStatus: 'idle',
+          restoredCount: 0,
+          pendingTasksCount: 0,
+          failedTasksCount: 0,
+        };
+      }
+
+      const archivalStatus = stateRow.archival_status || 'idle';
+      const hydrationStatus = (stateRow.hydration_status || 'idle') as WorkspaceHydrationResult['hydrationStatus'];
+      const targetWatermark = Number(stateRow.drive_last_synced_seq || 0);
+      const needsHydration =
+        archivalStatus === 'cache_released' ||
+        hydrationStatus === 'pending' ||
+        hydrationStatus === 'partial' ||
+        hydrationStatus === 'failed';
+
+      if (!needsHydration) {
+        return {
+          wasCacheReleased: false,
+          hydrated: false,
+          scope: 'none',
+          workspaceHydrationComplete: true,
+          hydrationStatus,
+          restoredCount: 0,
+          pendingTasksCount: 0,
+          failedTasksCount: 0,
+        };
+      }
+
+      // If a Staff member whose own tasks are already restored returns again while workspace is partial,
+      // skip redundant Drive downloads unless forceRefresh is explicitly requested.
+      if (!isAdmin && !params.forceRefresh && hydrationStatus === 'partial') {
+        const callerTasksRes = await options.executor.query<{
+          owner_uid: string;
+          status: string;
+          verified_at: Date | string | null;
+        }>(
+          `SELECT owner_uid, status, verified_at
+           FROM workspace_drive_restoration_tasks
+           WHERE workspace_id = $1`,
+          [params.workspaceId]
+        );
+        const myTasks = callerTasksRes.rows.filter((t) => t.owner_uid === params.actorUid);
+        const myColSyncRes = await options.executor.query<{ cnt: string | number }>(
+          `SELECT COUNT(*)::int AS cnt
+           FROM workspace_drive_collection_sync
+           WHERE workspace_id = $1 AND owner_uid = $2`,
+          [params.workspaceId, params.actorUid]
+        );
+        const hasMyCols = Number(myColSyncRes.rows[0]?.cnt ?? 0) > 0;
+        const allMineRestored =
+          myTasks.length > 0 &&
+          myTasks.every((t) => t.status === 'restored' && t.verified_at !== null);
+        if (allMineRestored || (!hasMyCols && callerTasksRes.rows.length > 0)) {
+          const pendingTasksCount = callerTasksRes.rows.filter((t) => t.status === 'pending').length;
+          const failedTasksCount = callerTasksRes.rows.filter((t) => t.status === 'failed').length;
+          return {
+            wasCacheReleased: true,
+            hydrated: true,
+            scope: 'member_and_shared',
+            workspaceHydrationComplete: false,
+            hydrationStatus: 'partial',
+            restoredCount: 0,
+            pendingTasksCount,
+            failedTasksCount,
+          };
+        }
+      }
+
+      const pull = await this.pullFromGoogleDrive({
+        workspaceId: params.workspaceId,
+        actorUid: params.actorUid,
+        actorRole: isAdmin ? params.actorRole || 'company_admin' : 'company_staff',
+        isMaster: Boolean(params.isMaster),
+        applyMode: 'apply',
+      });
+
+      const hasGlobalFailure =
+        Boolean(pull.errorCode) ||
+        pull.errors.length > 0 ||
+        pull.missingFiles.length > 0 ||
+        pull.checksumFailures.length > 0 ||
+        pull.folderIdentityErrors.length > 0;
+
+      // Update per-collection restoration tasks strictly for collections actually checked by this scope
+      const colSyncRes = await options.executor.query<{
+        owner_uid: string;
+        collection_name: string;
+        last_synced_seq: string | number;
+      }>(
+        `SELECT owner_uid, collection_name, last_synced_seq
+         FROM workspace_drive_collection_sync
+         WHERE workspace_id = $1`,
+        [params.workspaceId]
+      );
+      const colSyncSeqMap = new Map<string, number>();
+      for (const r of colSyncRes.rows) {
+        colSyncSeqMap.set(`${r.owner_uid}::${r.collection_name}`, Number(r.last_synced_seq || 0));
+      }
+
+      for (const colReport of pull.collections) {
+        if (!isAdmin && colReport.ownerUid !== params.actorUid) continue;
+        const watermark = colSyncSeqMap.get(`${colReport.ownerUid}::${colReport.collection}`) ?? targetWatermark;
+        if (colReport.error) {
+          await options.executor.query(
+            `INSERT INTO workspace_drive_restoration_tasks (
+               workspace_id, owner_uid, collection_name, status,
+               restored_watermark, restored_count, last_error, verified_at, updated_at
+             ) VALUES ($1, $2, $3, 'failed', 0, $4, $5, NULL, $6::timestamptz)
+             ON CONFLICT (workspace_id, owner_uid, collection_name)
+             DO UPDATE SET
+               status = 'failed',
+               restored_count = $4,
+               last_error = $5,
+               verified_at = NULL,
+               updated_at = $6::timestamptz`,
+            [
+              params.workspaceId,
+              colReport.ownerUid,
+              colReport.collection,
+              colReport.restoredCount,
+              colReport.error.slice(0, 500),
+              nowIso,
+            ]
+          );
+        } else {
+          await options.executor.query(
+            `INSERT INTO workspace_drive_restoration_tasks (
+               workspace_id, owner_uid, collection_name, status,
+               restored_watermark, restored_count, last_error, verified_at, updated_at
+             ) VALUES ($1, $2, $3, 'restored', $4, $5, NULL, $6::timestamptz, $6::timestamptz)
+             ON CONFLICT (workspace_id, owner_uid, collection_name)
+             DO UPDATE SET
+               status = 'restored',
+               restored_watermark = GREATEST(workspace_drive_restoration_tasks.restored_watermark, $4),
+               restored_count = $5,
+               last_error = NULL,
+               verified_at = $6::timestamptz,
+               updated_at = $6::timestamptz`,
+            [
+              params.workspaceId,
+              colReport.ownerUid,
+              colReport.collection,
+              watermark,
+              colReport.restoredCount,
+              nowIso,
+            ]
+          );
+        }
+      }
+
+      // Evaluate full workspace completion across ALL required tasks and collection sync rows
+      const tasksAfterRes = await options.executor.query<{
+        owner_uid: string;
+        collection_name: string;
+        status: string;
+        verified_at: Date | string | null;
+      }>(
+        `SELECT owner_uid, collection_name, status, verified_at
+         FROM workspace_drive_restoration_tasks
+         WHERE workspace_id = $1`,
+        [params.workspaceId]
+      );
+      const taskKeySet = new Set(tasksAfterRes.rows.map((t) => `${t.owner_uid}::${t.collection_name}`));
+      let missingRequiredTaskCount = 0;
+      for (const r of colSyncRes.rows) {
+        if (!taskKeySet.has(`${r.owner_uid}::${r.collection_name}`)) {
+          missingRequiredTaskCount += 1;
+        }
+      }
+      const pendingTasksCount =
+        tasksAfterRes.rows.filter((t) => t.status === 'pending').length + missingRequiredTaskCount;
+      const failedTasksCount = tasksAfterRes.rows.filter((t) => t.status === 'failed').length;
+
+      if (hasGlobalFailure) {
+        const errCode =
+          pull.errorCode ??
+          (pull.missingFiles.length > 0
+            ? 'DRIVE_MISSING_FILES'
+            : pull.checksumFailures.length > 0
+              ? 'DRIVE_CHECKSUM_MISMATCH'
+              : pull.folderIdentityErrors.length > 0
+                ? 'DRIVE_FOLDER_IDENTITY_ERROR'
+                : 'DRIVE_HYDRATION_FAILED');
+        const errMessage =
+          pull.errorMessage ??
+          pull.errors[0]?.error ??
+          pull.missingFiles[0] ??
+          pull.folderIdentityErrors[0] ??
+          'Failed to restore workspace data from Google Drive.';
+
+        await options.executor.query(
+          `UPDATE sync_workspace_state
+           SET archival_status = 'cache_released',
+               hydration_status = 'failed',
+               hydration_last_error = $2,
+               updated_at = $3::timestamptz
+           WHERE workspace_id = $1`,
+          [params.workspaceId, errMessage.slice(0, 500), nowIso]
+        );
+        return {
+          wasCacheReleased: true,
+          hydrated: false,
+          scope: isAdmin ? 'workspace' : 'member_and_shared',
+          workspaceHydrationComplete: false,
+          hydrationStatus: 'failed',
+          restoredCount: pull.restoredCount,
+          pendingTasksCount,
+          failedTasksCount: Math.max(failedTasksCount, 1),
+          errorCode: errCode,
+          errorMessage: errMessage,
+        };
+      }
+
+      // Only mark full workspace hydration complete when Admin/authorized workspace scope succeeds
+      // AND every required collection/member task is restored with zero pending/failed tasks.
+      const allTasksRestored =
+        pendingTasksCount === 0 &&
+        failedTasksCount === 0 &&
+        tasksAfterRes.rows.every((t) => t.status === 'restored' && t.verified_at !== null);
+
+      const isWorkspaceComplete = isAdmin && allTasksRestored;
+
+      if (isWorkspaceComplete) {
+        const unsyncedAfterHydrateRes = await options.executor.query<{ cnt: string | number }>(
+          `SELECT COUNT(*)::int AS cnt
+           FROM sync_operations
+           WHERE workspace_id = $1
+             AND (COALESCE(drive_sync_status, 'pending') <> 'synced' OR drive_verified_at IS NULL)`,
+          [params.workspaceId]
+        );
+        const allOpsVerified = Number(unsyncedAfterHydrateRes.rows[0]?.cnt ?? 0) === 0;
+        if (allOpsVerified) {
+          await options.executor.query(
+            `UPDATE workspace_drive_collection_sync c
+             SET last_synced_seq = GREATEST(
+               c.last_synced_seq,
+               COALESCE((
+                 SELECT MAX(r.last_seq_no)
+                 FROM sync_records r
+                 WHERE r.workspace_id = c.workspace_id
+                   AND r.owner_uid = c.owner_uid
+                   AND r.module = c.collection_name
+               ), 0)
+             )
+             WHERE c.workspace_id = $1
+               AND c.sync_status = 'synced'
+               AND c.last_verified_at IS NOT NULL`,
+            [params.workspaceId]
+          );
+        }
+        await options.executor.query(
+          `UPDATE sync_workspace_state
+           SET archival_status = 'idle',
+               hydration_status = 'complete',
+               drive_last_synced_seq = CASE
+                 WHEN $4::boolean THEN GREATEST(drive_last_synced_seq, last_accepted_seq_no)
+                 ELSE drive_last_synced_seq
+               END,
+               hydrated_watermark = CASE
+                 WHEN $4::boolean THEN GREATEST(hydrated_watermark, last_accepted_seq_no, $2)
+                 ELSE GREATEST(hydrated_watermark, $2)
+               END,
+               last_hydrated_at = $3::timestamptz,
+               hydration_last_error = NULL,
+               updated_at = $3::timestamptz
+           WHERE workspace_id = $1`,
+          [params.workspaceId, targetWatermark, nowIso, allOpsVerified]
+        );
+        return {
+          wasCacheReleased: true,
+          hydrated: true,
+          scope: 'workspace',
+          workspaceHydrationComplete: true,
+          hydrationStatus: 'complete',
+          restoredCount: pull.restoredCount,
+          pendingTasksCount: 0,
+          failedTasksCount: 0,
+        };
+      }
+
+      // Partial hydration (e.g., Staff-first return or incomplete collection set):
+      // NEVER mark the whole workspace hydrated/idle!
+      // Record last_hydrated_at for cooldown without faking last_accepted_change_at.
+      await options.executor.query(
+        `UPDATE sync_workspace_state
+         SET archival_status = 'cache_released',
+             hydration_status = 'partial',
+             last_hydrated_at = $2::timestamptz,
+             hydration_last_error = NULL,
+             updated_at = $2::timestamptz
+         WHERE workspace_id = $1`,
+        [params.workspaceId, nowIso]
+      );
+      return {
+        wasCacheReleased: true,
+        hydrated: true,
+        scope: isAdmin ? 'workspace' : 'member_and_shared',
+        workspaceHydrationComplete: false,
+        hydrationStatus: 'partial',
+        restoredCount: pull.restoredCount,
+        pendingTasksCount,
+        failedTasksCount,
       };
     },
 
@@ -4481,6 +5627,48 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
         const results: Stage2DriveSyncResult[] = [];
         for (const wsId of wsIds) {
           results.push(await this.syncWorkspaceNow({ workspaceId: wsId }));
+        }
+        // Automatically release verified temporary PG cache rows for genuinely inactive workspaces (default: 4h)
+        // Gated strictly behind VEYLO_STAGE2_CACHE_EVICTION_ENABLED (default: OFF until controlled live verification passes).
+        if (autoCacheEvictionEnabled) {
+          const failedWsSet = new Set(
+            results
+              .filter((r) => Boolean(r.errorCode) || r.failedCollections.length > 0)
+              .map((r) => r.workspaceId)
+          );
+          const idleWsIds = await this.listWorkspacesEligibleForCacheRelease(20);
+          for (const wsId of idleWsIds) {
+            if (failedWsSet.has(wsId)) continue;
+            try {
+              const rel = await this.releaseInactiveSyncedCache({ workspaceId: wsId });
+              if (!rel.released) {
+                const benignSkipReasons = new Set([
+                  'lock_busy',
+                  'already_released',
+                  'hydration_incomplete',
+                  'not_verified_synced',
+                  'unsynced_seq',
+                  'not_idle_long_enough',
+                  'restoration_cooldown_active',
+                  'unsynced_operations_present',
+                  'records_newer_than_watermark',
+                ]);
+                if (!rel.reason || !benignSkipReasons.has(rel.reason)) {
+                  lastCacheReleaseFailedAt = new Date(nowMs()).toISOString();
+                  lastCacheReleaseErrorCode = sanitizeCycleErrorCode(rel.reason || 'CACHE_RELEASE_FAILED');
+                  console.error(
+                    `[stage2] Cache release skipped/failed for workspace ${wsId}: ${lastCacheReleaseErrorCode} (${redactSecretsForLog(rel.detail || '')})`
+                  );
+                }
+              }
+            } catch (relErr) {
+              lastCacheReleaseFailedAt = new Date(nowMs()).toISOString();
+              lastCacheReleaseErrorCode = sanitizeCycleErrorCode('CACHE_RELEASE_EXCEPTION');
+              console.error(
+                `[stage2] Cache release exception for workspace ${wsId}: ${redactSecretsForLog(relErr instanceof Error ? relErr.message : String(relErr))}`
+              );
+            }
+          }
         }
         const firstFailure = results.find(
           (r) => Boolean(r.errorCode) || r.failedCollections.length > 0

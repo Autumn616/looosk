@@ -1136,6 +1136,21 @@ describe('Stage 1 Final Critical Security & PostgreSQL Persistence Remediation',
       await pglite.close();
     });
 
+    // Explicitly configure broad Staff visibility for this SSE revocation test
+    // (production getWorkspaceStaffVisibilityMode fails closed to 'assigned' if omitted).
+    const visSeed = await request(baseUrl)
+      .post(`/api/workspaces/${wsId}/sync/operations`)
+      .set('Authorization', 'Bearer tok-owner')
+      .send({
+        operationId: 'op_seed_ws_visibility_all',
+        module: 'workspace',
+        recordId: wsId,
+        opType: 'settings_update',
+        baseRevision: 0,
+        payload: { id: wsId, staffVisibilityMode: 'all' },
+      });
+    expect(visSeed.status).toBe(200);
+
     // Connect Admin, Staff A, and Staff B to SSE; also mint a spare unused ticket for Staff A before suspension
     const adminTicketResp = await request(baseUrl)
       .post(`/api/workspaces/${wsId}/sync/sse-ticket`)

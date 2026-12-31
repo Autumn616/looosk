@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -694,8 +695,31 @@ describe('P0 Security & Remediation Regressions', () => {
       srv.on('error', reject);
     });
 
+    const generateDisposableBase32 = (len = 32): string => {
+      const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+      const bytes = crypto.randomBytes(len);
+      let out = '';
+      for (let i = 0; i < len; i += 1) {
+        out += alphabet[bytes[i]! % alphabet.length];
+      }
+      return out;
+    };
+    const disposableTotpSecret =
+      process.env.TEST_MASTER_TOTP_SECRET?.trim() || generateDisposableBase32(32);
+    const disposableSessionSecret =
+      process.env.TEST_MASTER_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+    const disposableByosKey =
+      process.env.TEST_BYOS_TOKEN_ENCRYPTION_KEY?.trim() || crypto.randomBytes(32).toString('hex');
+
     const child = spawn(process.execPath, [serverBundle], {
-      env: { ...process.env, NODE_ENV: 'production', PORT: String(port) },
+      env: {
+        ...process.env,
+        NODE_ENV: 'production',
+        PORT: String(port),
+        MASTER_TOTP_SECRET: disposableTotpSecret,
+        MASTER_SESSION_SECRET: disposableSessionSecret,
+        BYOS_TOKEN_ENCRYPTION_KEY: disposableByosKey,
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 

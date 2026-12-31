@@ -120,13 +120,13 @@ describe('VEYLO_DRIVE_PERSISTENCE_IDLE_MINUTES validation', () => {
     }
   });
 
-  it('defaults to 3 minutes when unset or blank', () => {
+  it('defaults to 4 hours (240 minutes) when unset or blank', () => {
     expect(resolveDrivePersistenceIdleConfig({})).toEqual({
       idleMinutes: DEFAULT_DRIVE_PERSISTENCE_IDLE_MINUTES,
-      idleMs: 180_000,
+      idleMs: 240 * 60_000,
       source: 'default',
     });
-    expect(resolveDrivePersistenceIdleConfig({ VEYLO_DRIVE_PERSISTENCE_IDLE_MINUTES: '   ' }).idleMinutes).toBe(3);
+    expect(resolveDrivePersistenceIdleConfig({ VEYLO_DRIVE_PERSISTENCE_IDLE_MINUTES: '   ' }).idleMinutes).toBe(240);
   });
 
   it.each([1, 3, 5, 15, 60, 240])('accepts valid positive integer %i', (minutes) => {

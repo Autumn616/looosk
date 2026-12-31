@@ -5,12 +5,12 @@
  *   VEYLO_DRIVE_PERSISTENCE_IDLE_MINUTES
  *
  * Rules:
- * - Default when unset/empty: 3 minutes
+ * - Default when unset/empty: 240 minutes (4 hours)
  * - Valid values: strictly positive integers only (1, 3, 5, 15, 60, 240, ...)
  * - Invalid values (0, negative, decimals, text, malformed): fail startup immediately
  */
 
-export const DEFAULT_DRIVE_PERSISTENCE_IDLE_MINUTES = 3;
+export const DEFAULT_DRIVE_PERSISTENCE_IDLE_MINUTES = 240;
 export const DRIVE_PERSISTENCE_ENV_KEY = 'VEYLO_DRIVE_PERSISTENCE_IDLE_MINUTES';
 
 export interface DrivePersistenceIdleConfig {
@@ -60,6 +60,21 @@ export function resolveDrivePersistenceIdleConfig(
     idleMs: parsed * 60 * 1000,
     source: 'env',
   };
+}
+
+export const STAGE2_CACHE_EVICTION_ENABLED_ENV_KEY = 'VEYLO_STAGE2_CACHE_EVICTION_ENABLED';
+
+/**
+ * Feature flag controlling automatic background PostgreSQL cache eviction after inactivity.
+ * Defaults strictly to FALSE (OFF) until controlled live verification completes.
+ */
+export function resolveStage2CacheEvictionEnabled(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const raw = env[STAGE2_CACHE_EVICTION_ENABLED_ENV_KEY];
+  if (raw === undefined) return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === 'true' || normalized === '1';
 }
 
 export function formatIdleDurationLabel(minutes: number): string {

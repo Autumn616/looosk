@@ -347,7 +347,6 @@ export const AdminConsole: React.FC = () => {
   const [twoFactorSetupInfo, setTwoFactorSetupInfo] = useState<TwoFactorSetupInfo | null>(null);
   const [loadingTwoFactorSetup, setLoadingTwoFactorSetup] = useState(false);
   const [totpCodeInput, setTotpCodeInput] = useState('');
-  const [fallbackSecretInput, setFallbackSecretInput] = useState('');
   const [verifying2fa, setVerifying2fa] = useState(false);
   const [twoFactorError, setTwoFactorError] = useState<string | null>(null);
   const [copiedTotpSecret, setCopiedTotpSecret] = useState(false);
@@ -377,7 +376,6 @@ export const AdminConsole: React.FC = () => {
   // Double-confirm 2FA modal state for high-privilege plan actions
   const [pendingPlanModal, setPendingPlanModal] = useState<PendingPlanModalState | null>(null);
   const [modalTotpCode, setModalTotpCode] = useState('');
-  const [modalFallbackSecret, setModalFallbackSecret] = useState('');
   const [executingPlanAction, setExecutingPlanAction] = useState(false);
   const [modalActionError, setModalActionError] = useState<string | null>(null);
 
@@ -1011,7 +1009,7 @@ export const AdminConsole: React.FC = () => {
     }
   };
 
-  const handleVerify2faLogin = async (e?: React.FormEvent, usePreviewFallback = false) => {
+  const handleVerify2faLogin = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!authUser) return;
     setTwoFactorError(null);
@@ -1027,8 +1025,6 @@ export const AdminConsole: React.FC = () => {
         },
         body: JSON.stringify({
           ...(totpCodeInput.trim() ? { totpCode: totpCodeInput.trim() } : {}),
-          ...(fallbackSecretInput.trim() ? { fallbackSecret: fallbackSecretInput.trim() } : {}),
-          ...(usePreviewFallback ? { useSessionFallback: true } : {}),
         }),
       });
       const data = (await resp.json().catch(() => null)) as {
@@ -1043,7 +1039,6 @@ export const AdminConsole: React.FC = () => {
       }
 
       setTotpCodeInput('');
-      setFallbackSecretInput('');
       setTwoFactorVerified(true);
       const targetUrl = `/${window.location.search}`;
       window.history.replaceState({}, '', targetUrl);
@@ -1096,7 +1091,6 @@ export const AdminConsole: React.FC = () => {
   }) => {
     const targetWorkspaceId = params.user.workspaceId || params.user.uid;
     setModalTotpCode('');
-    setModalFallbackSecret('');
     setModalActionError(null);
     setPendingPlanModal({
       user: params.user,
@@ -1111,7 +1105,7 @@ export const AdminConsole: React.FC = () => {
     });
   };
 
-  const handleConfirmPlanAction = async (e?: React.FormEvent, usePreviewFallback = false) => {
+  const handleConfirmPlanAction = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!pendingPlanModal || !authUser) return;
     setModalActionError(null);
@@ -1135,8 +1129,6 @@ export const AdminConsole: React.FC = () => {
         body: JSON.stringify({
           ...pendingPlanModal.payload,
           ...(modalTotpCode.trim() ? { totpCode: modalTotpCode.trim() } : {}),
-          ...(modalFallbackSecret.trim() ? { fallbackSecret: modalFallbackSecret.trim() } : {}),
-          ...(usePreviewFallback ? { useSessionFallback: true } : {}),
         }),
       });
 
@@ -1161,7 +1153,6 @@ export const AdminConsole: React.FC = () => {
       });
       setPendingPlanModal(null);
       setModalTotpCode('');
-      setModalFallbackSecret('');
       await Promise.all([loadUsersDirectory(), loadConsoleCollections()]);
     } catch (err) {
       setModalActionError(err instanceof Error ? err.message : 'Unable to execute action.');
@@ -1863,7 +1854,7 @@ export const AdminConsole: React.FC = () => {
             )
           )}
 
-          <form onSubmit={(e) => void handleVerify2faLogin(e, false)} className="space-y-4">
+          <form onSubmit={(e) => void handleVerify2faLogin(e)} className="space-y-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
                 6-Digit Authenticator Code
@@ -1880,34 +1871,6 @@ export const AdminConsole: React.FC = () => {
                 className="w-full h-11 px-3 text-base tracking-[0.35em] text-center font-mono tabular-nums bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
               />
             </div>
-
-            {twoFactorSetupInfo && !twoFactorSetupInfo.configured && (
-              <div className="space-y-2 border-t border-slate-200 pt-3">
-                {twoFactorSetupInfo.hasSessionSecret ? (
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Or Master Session Secret Fallback (only while MASTER_TOTP_SECRET is unset)
-                    </label>
-                    <input
-                      type="password"
-                      value={fallbackSecretInput}
-                      onChange={(e) => setFallbackSecretInput(e.target.value)}
-                      placeholder="Enter MASTER_SESSION_SECRET"
-                      className="w-full h-9 px-3 text-sm bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
-                    />
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={verifying2fa}
-                    onClick={() => void handleVerify2faLogin(undefined, true)}
-                    className="w-full h-9 px-4 text-xs font-medium text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg cursor-pointer"
-                  >
-                    Continue with Local Preview Fallback (No TOTP/Session Secret Configured)
-                  </button>
-                )}
-              </div>
-            )}
 
             <button
               type="submit"
@@ -3841,7 +3804,7 @@ export const AdminConsole: React.FC = () => {
             </div>
 
             <form
-              onSubmit={(e) => void handleConfirmPlanAction(e, false)}
+              onSubmit={(e) => void handleConfirmPlanAction(e)}
               className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4"
             >
               <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950 space-y-1">
@@ -3876,34 +3839,6 @@ export const AdminConsole: React.FC = () => {
                   className="w-full h-11 px-3 text-base tracking-[0.35em] text-center font-mono tabular-nums bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                 />
               </div>
-
-              {twoFactorSetupInfo && !twoFactorSetupInfo.configured && (
-                <div className="space-y-2 border-t border-slate-200 pt-3">
-                  {twoFactorSetupInfo.hasSessionSecret ? (
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Or Master Session Secret Fallback
-                      </label>
-                      <input
-                        type="password"
-                        value={modalFallbackSecret}
-                        onChange={(e) => setModalFallbackSecret(e.target.value)}
-                        placeholder="Enter MASTER_SESSION_SECRET"
-                        className="w-full h-9 px-3 text-xs bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg"
-                      />
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={executingPlanAction}
-                      onClick={() => void handleConfirmPlanAction(undefined, true)}
-                      className="w-full h-9 px-3 text-xs font-medium text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg cursor-pointer"
-                    >
-                      Confirm with Preview Fallback (No TOTP Secret Configured)
-                    </button>
-                  )}
-                </div>
-              )}
 
               <div className="flex items-center justify-end gap-2.5 pt-2">
                 <button

@@ -132,6 +132,48 @@ export interface WorkspaceDriveCollectionSyncRecord {
   updatedAt: string;
 }
 
+export type DriveFolderIdentityVerificationStatus =
+  | 'verified'
+  | 'missing'
+  | 'trashed'
+  | 'conflict'
+  | 'replaced';
+
+export interface DriveFolderIdentityRecord {
+  workspaceId: string;
+  folderKey: string;
+  ownerUid: string | null;
+  folderType: string;
+  driveFolderId: string;
+  parentFolderId: string | null;
+  folderName: string;
+  previousDriveFolderId: string | null;
+  verificationStatus: DriveFolderIdentityVerificationStatus;
+  replacedAt: string | null;
+  verifiedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function safeFolderKeySegment(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .slice(0, 96);
+}
+
+export function buildDriveFolderKey(ownerUid: string | null | undefined, folderType: string): string {
+  const safeType = safeFolderKeySegment(folderType);
+  if (!ownerUid || !ownerUid.trim()) {
+    return `ws__${safeType}`;
+  }
+  const safeUid = safeFolderKeySegment(ownerUid);
+  if (safeType.startsWith('collection:')) {
+    return `col__${safeUid}__${safeFolderKeySegment(safeType.slice('collection:'.length))}`;
+  }
+  return `mem__${safeUid}__${safeType}`;
+}
+
 function toIsoOrNull(val: unknown): string | null {
   if (!val) return null;
   if (val instanceof Date) return val.toISOString();
@@ -254,6 +296,34 @@ function mapCollectionSyncRow(row: Record<string, unknown>): WorkspaceDriveColle
     nextRetryAt: toIsoOrNull(row.next_retry_at),
     lastError: row.last_error ? String(row.last_error) : null,
     lastVerifiedAt: toIsoOrNull(row.last_verified_at),
+    updatedAt: toIsoOrNull(row.updated_at) || new Date().toISOString(),
+  };
+}
+
+function mapFolderIdentityRow(row: Record<string, unknown>): DriveFolderIdentityRecord {
+  const rawStatus = String(row.verification_status || 'verified');
+  const status: DriveFolderIdentityVerificationStatus =
+    rawStatus === 'missing' ||
+    rawStatus === 'trashed' ||
+    rawStatus === 'conflict' ||
+    rawStatus === 'replaced'
+      ? rawStatus
+      : 'verified';
+  return {
+    workspaceId: String(row.workspace_id),
+    folderKey: String(row.folder_key),
+    ownerUid: row.owner_uid ? String(row.owner_uid) : null,
+    folderType: String(row.folder_type),
+    driveFolderId: String(row.drive_folder_id),
+    parentFolderId: row.parent_folder_id ? String(row.parent_folder_id) : null,
+    folderName: String(row.folder_name || ''),
+    previousDriveFolderId: row.previous_drive_folder_id
+      ? String(row.previous_drive_folder_id)
+      : null,
+    verificationStatus: status,
+    replacedAt: toIsoOrNull(row.replaced_at),
+    verifiedAt: toIsoOrNull(row.verified_at),
+    createdAt: toIsoOrNull(row.created_at) || new Date().toISOString(),
     updatedAt: toIsoOrNull(row.updated_at) || new Date().toISOString(),
   };
 }
@@ -1146,5 +1216,168 @@ export class WorkspaceDriveRepository {
       [wsId, uid, col, colFolderId, input.snapshotsFolderId ?? null, input.journalFolderId ?? null]
     );
     return res.rows[0] ? mapCollectionSyncRow(res.rows[0]) : null;
+  }
+
+  async upsertFolderIdentity(input: {
+    workspaceId: string;
+    folderKey?: string;
+    ownerUid?: string | null;
+    folderType: string;
+    driveFolderId: string;
+    parentFolderId?: string | null;
+    folderName: string;
+    verificationStatus?: DriveFolderIdentityVerificationStatus;
+    verifiedAt?: Date | string | null;
+  }): Promise<DriveFolderIdentityRecord> {
+    const wsId = assertNonEmptyId(input.workspaceId, 'workspaceId');
+    const folderType = assertNonEmptyId(input.folderType, 'folderType');
+    const driveFolderId = assertNonEmptyId(input.driveFolderId, 'driveFolderId');
+    const ownerUid = input.ownerUid ? input.ownerUid.trim() || null : null;
+    const folderKey = input.folderKey?.trim() || buildDriveFolderKey(ownerUid, folderType);
+    const verifiedIso = input.verifiedAt
+      ? input.verifiedAt instanceof Date
+        ? input.verifiedAt.toISOString()
+        : input.verifiedAt
+      : new Date().toISOString();
+
+    const res = await this.executor.query<Record<string, unknown>>(
+      `INSERT INTO workspace_drive_folder_identities (
+        workspace_id,
+        folder_key,
+        owner_uid,
+        folder_type,
+        drive_folder_id,
+        parent_folder_id,
+        folder_name,
+        verification_status,
+        verified_at,
+        created_at,
+        updated_at
+      ) VALUES (
+        $1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz, NOW(), NOW()
+      )
+      ON CONFLICT (workspace_id, folder_key) DO UPDATE SET
+        owner_uid = COALESCE(EXCLUDED.owner_uid, workspace_drive_folder_identities.owner_uid),
+        folder_type = EXCLUDED.folder_type,
+        previous_drive_folder_id = CASE
+          WHEN workspace_drive_folder_identities.drive_folder_id <> EXCLUDED.drive_folder_id
+          THEN workspace_drive_folder_identities.drive_folder_id
+          ELSE workspace_drive_folder_identities.previous_drive_folder_id
+        END,
+        replaced_at = CASE
+          WHEN workspace_drive_folder_identities.drive_folder_id <> EXCLUDED.drive_folder_id
+          THEN NOW()
+          ELSE workspace_drive_folder_identities.replaced_at
+        END,
+        drive_folder_id = EXCLUDED.drive_folder_id,
+        parent_folder_id = COALESCE(EXCLUDED.parent_folder_id, workspace_drive_folder_identities.parent_folder_id),
+        folder_name = EXCLUDED.folder_name,
+        verification_status = EXCLUDED.verification_status,
+        verified_at = COALESCE(EXCLUDED.verified_at, workspace_drive_folder_identities.verified_at),
+        updated_at = NOW()
+      RETURNING *`,
+      [
+        wsId,
+        folderKey,
+        ownerUid,
+        folderType,
+        driveFolderId,
+        input.parentFolderId ?? null,
+        input.folderName,
+        input.verificationStatus ?? 'verified',
+        verifiedIso,
+      ]
+    );
+    return mapFolderIdentityRow(res.rows[0]);
+  }
+
+  async getFolderIdentity(
+    workspaceId: string,
+    folderKey: string
+  ): Promise<DriveFolderIdentityRecord | null> {
+    const wsId = assertNonEmptyId(workspaceId, 'workspaceId');
+    const key = assertNonEmptyId(folderKey, 'folderKey');
+    const res = await this.executor.query<Record<string, unknown>>(
+      `SELECT * FROM workspace_drive_folder_identities
+       WHERE workspace_id = $1 AND folder_key = $2`,
+      [wsId, key]
+    );
+    return res.rows[0] ? mapFolderIdentityRow(res.rows[0]) : null;
+  }
+
+  async listFolderIdentitiesForWorkspace(
+    workspaceId: string
+  ): Promise<DriveFolderIdentityRecord[]> {
+    const wsId = assertNonEmptyId(workspaceId, 'workspaceId');
+    const res = await this.executor.query<Record<string, unknown>>(
+      `SELECT * FROM workspace_drive_folder_identities
+       WHERE workspace_id = $1
+       ORDER BY folder_key ASC`,
+      [wsId]
+    );
+    return res.rows.map(mapFolderIdentityRow);
+  }
+
+  async markFolderIdentityStatus(
+    workspaceId: string,
+    folderKey: string,
+    status: DriveFolderIdentityVerificationStatus
+  ): Promise<DriveFolderIdentityRecord | null> {
+    const wsId = assertNonEmptyId(workspaceId, 'workspaceId');
+    const key = assertNonEmptyId(folderKey, 'folderKey');
+    const res = await this.executor.query<Record<string, unknown>>(
+      `UPDATE workspace_drive_folder_identities
+       SET verification_status = $3,
+           updated_at = NOW()
+       WHERE workspace_id = $1 AND folder_key = $2
+       RETURNING *`,
+      [wsId, key, status]
+    );
+    return res.rows[0] ? mapFolderIdentityRow(res.rows[0]) : null;
+  }
+
+  /**
+   * Unified operational lookup: (workspaceId, ownerUid, folderType) -> actual Google Drive folder ID.
+   * Checks `workspace_drive_folder_identities` first and falls back to legacy canonical columns
+   * in existing operational tables if a row has not yet been backfilled.
+   */
+  async resolveFolderId(
+    workspaceId: string,
+    ownerUid: string | null | undefined,
+    folderType: string
+  ): Promise<string | null> {
+    const wsId = assertNonEmptyId(workspaceId, 'workspaceId');
+    const key = buildDriveFolderKey(ownerUid, folderType);
+    const cached = await this.getFolderIdentity(wsId, key);
+    if (cached?.driveFolderId) {
+      return cached.driveFolderId;
+    }
+
+    if (!ownerUid) {
+      const conn = await this.getConnection(wsId);
+      if (folderType === 'root') return conn?.rootFolderId ?? null;
+      if (folderType === 'workspace') return conn?.workspaceRootFolderId ?? null;
+      if (folderType === 'members') return conn?.membersFolderId ?? null;
+      const shared = await this.getSharedFolders(wsId);
+      if (folderType === 'shared') return shared?.sharedRootFolderId ?? null;
+      if (folderType === 'shared_files') return shared?.sharedFilesFolderId ?? null;
+      if (folderType === 'shared_documents') return shared?.sharedDocumentsFolderId ?? null;
+      return null;
+    }
+
+    const member = await this.getMemberFolder(wsId, ownerUid);
+    if (folderType === 'member_root') return member?.memberRootFolderId ?? null;
+    if (folderType === 'crm') return member?.crmFolderId ?? null;
+    if (folderType === 'imports') return member?.importsFolderId ?? null;
+    if (folderType === 'attachments') return member?.attachmentsFolderId ?? null;
+    if (folderType === 'exports') return member?.exportsFolderId ?? null;
+    if (folderType === 'documents') return member?.documentsFolderId ?? null;
+    if (folderType === 'other_collections') return member?.otherCollectionsFolderId ?? null;
+    if (folderType.startsWith('collection:')) {
+      const colName = folderType.slice('collection:'.length);
+      const col = await this.getCollectionSync(wsId, ownerUid, colName);
+      return col?.collectionFolderId ?? null;
+    }
+    return null;
   }
 }

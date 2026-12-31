@@ -9,6 +9,7 @@ import {
   type DriveIdentityRegistry,
 } from './driveIdentityRegistry.ts';
 import {
+  buildDriveFolderKey,
   type WorkspaceDriveConnectionRecord,
   type WorkspaceDriveFileRecord,
   WorkspaceDriveRepository,
@@ -768,6 +769,81 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
     };
   };
 
+  const persistAndVerifyFolderIdentity = async (params: {
+    workspaceId: string;
+    ownerUid?: string | null;
+    folderType: string;
+    driveFolderId: string;
+    parentFolderId?: string | null;
+    folderName: string;
+    allowReplace?: boolean;
+  }): Promise<string> => {
+    const folderKey = buildDriveFolderKey(params.ownerUid, params.folderType);
+    const verifiedIso = new Date().toISOString();
+
+    if (options.identityRegistry) {
+      await options.identityRegistry.recordFolderIdentity({
+        workspaceId: params.workspaceId,
+        folderKey,
+        ownerUid: params.ownerUid ?? null,
+        folderType: params.folderType,
+        driveFolderId: params.driveFolderId,
+        parentFolderId: params.parentFolderId ?? null,
+        folderName: params.folderName,
+        verificationStatus: 'verified',
+        verifiedAt: verifiedIso,
+        allowReplace: params.allowReplace,
+      });
+    }
+
+    await repository.upsertFolderIdentity({
+      workspaceId: params.workspaceId,
+      folderKey,
+      ownerUid: params.ownerUid ?? null,
+      folderType: params.folderType,
+      driveFolderId: params.driveFolderId,
+      parentFolderId: params.parentFolderId ?? null,
+      folderName: params.folderName,
+      verificationStatus: 'verified',
+      verifiedAt: verifiedIso,
+    });
+
+    const pgCheck = await repository.getFolderIdentity(params.workspaceId, folderKey);
+    if (!pgCheck || pgCheck.driveFolderId !== params.driveFolderId) {
+      throw new DriveIdentityError(
+        409,
+        'DRIVE_IDENTITY_MISMATCH',
+        `PostgreSQL folder identity read-back verification failed for "${folderKey}".`,
+        {
+          folderKey,
+          expectedDriveFolderId: params.driveFolderId,
+          actualPostgresId: pgCheck?.driveFolderId ?? null,
+        }
+      );
+    }
+
+    if (options.identityRegistry) {
+      const fsCheck = await options.identityRegistry.getFolderIdentity(
+        params.workspaceId,
+        folderKey
+      );
+      if (fsCheck && fsCheck.driveFolderId !== params.driveFolderId) {
+        throw new DriveIdentityError(
+          409,
+          'DRIVE_IDENTITY_MISMATCH',
+          `Firestore folder identity read-back verification failed for "${folderKey}".`,
+          {
+            folderKey,
+            expectedDriveFolderId: params.driveFolderId,
+            actualFirestoreId: fsCheck.driveFolderId,
+          }
+        );
+      }
+    }
+
+    return folderKey;
+  };
+
   const provisionMemberTreeUnlocked = async (params: {
     workspaceId: string;
     membersFolderId: string;
@@ -804,6 +880,15 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
         workspaceId: params.workspaceId,
         firebaseUid: params.userId,
         pgUserDriveFolderId: existingMember?.memberRootFolderId ?? null,
+        pgMemberSubfolders: existingMember
+          ? {
+              crmFolderId: existingMember.crmFolderId,
+              importsFolderId: existingMember.importsFolderId,
+              attachmentsFolderId: existingMember.attachmentsFolderId,
+              exportsFolderId: existingMember.exportsFolderId,
+              documentsFolderId: existingMember.documentsFolderId,
+            }
+          : undefined,
       });
       fsUserDriveFolderId = checkedUser.user?.driveFolderId ?? null;
     }
@@ -914,6 +999,12 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
       );
     }
 
+    const repairedSubfolders = new Set<string>(
+      (params.repairedOut ?? [])
+        .filter((r) => r.userId === params.userId && r.scope === 'member_subfolder')
+        .map((r) => r.folderName.toLowerCase())
+    );
+
     if (options.identityRegistry) {
       // Allow replace ONLY when the old bound Drive folder was confirmed missing/trashed and recreated under verified workspace root.
       await options.identityRegistry.recordUserDriveIdentity({
@@ -921,18 +1012,30 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
         workspaceId: params.workspaceId,
         driveFolderId: saved.memberRootFolderId,
         role: effectiveRole === 'company_admin' ? 'admin' : 'staff',
-        allowReplace: Boolean(memberRoot.repairedFromMissingOrTrashed),
+        crmFolderId: saved.crmFolderId,
+        importsFolderId: saved.importsFolderId,
+        attachmentsFolderId: saved.attachmentsFolderId,
+        exportsFolderId: saved.exportsFolderId,
+        documentsFolderId: saved.documentsFolderId,
+        allowReplace:
+          Boolean(memberRoot.repairedFromMissingOrTrashed) || repairedSubfolders.size > 0,
       });
       const verifiedUser = await options.identityRegistry.getUserIdentity(params.userId);
       if (
         !verifiedUser ||
         verifiedUser.workspaceId !== params.workspaceId ||
-        verifiedUser.driveFolderId !== saved.memberRootFolderId
+        verifiedUser.driveFolderId !== saved.memberRootFolderId ||
+        (verifiedUser.crmFolderId && verifiedUser.crmFolderId !== saved.crmFolderId) ||
+        (verifiedUser.importsFolderId && verifiedUser.importsFolderId !== saved.importsFolderId) ||
+        (verifiedUser.attachmentsFolderId &&
+          verifiedUser.attachmentsFolderId !== saved.attachmentsFolderId) ||
+        (verifiedUser.exportsFolderId && verifiedUser.exportsFolderId !== saved.exportsFolderId) ||
+        (verifiedUser.documentsFolderId && verifiedUser.documentsFolderId !== saved.documentsFolderId)
       ) {
         throw new DriveIdentityError(
           409,
           'DRIVE_IDENTITY_MISMATCH',
-          'Firestore user driveFolderId read-back verification failed after provisioning.',
+          'Firestore user driveFolderId/subfolder read-back verification failed after provisioning.',
           {
             firebaseUid: params.userId,
             expectedWorkspaceId: params.workspaceId,
@@ -942,6 +1045,31 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
           }
         );
       }
+    }
+
+    await persistAndVerifyFolderIdentity({
+      workspaceId: params.workspaceId,
+      ownerUid: params.userId,
+      folderType: 'member_root',
+      driveFolderId: saved.memberRootFolderId,
+      parentFolderId: params.membersFolderId,
+      folderName: folderLabel,
+      allowReplace: Boolean(memberRoot.repairedFromMissingOrTrashed),
+    });
+    for (const spec of MEMBER_SUBFOLDER_SPECS) {
+      const subId = getSubfolderColumnValue(saved, spec.kind);
+      if (!subId) continue;
+      await persistAndVerifyFolderIdentity({
+        workspaceId: params.workspaceId,
+        ownerUid: params.userId,
+        folderType: spec.kind,
+        driveFolderId: subId,
+        parentFolderId: saved.memberRootFolderId,
+        folderName: spec.folderName,
+        allowReplace:
+          Boolean(memberRoot.repairedFromMissingOrTrashed) ||
+          repairedSubfolders.has(spec.folderName.toLowerCase()),
+      });
     }
 
     return saved;
@@ -979,6 +1107,8 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
             pgWorkspaceFolderId: existingConn?.workspaceRootFolderId ?? null,
             pgMembersFolderId: existingConn?.membersFolderId ?? null,
             pgSharedFolderId: existingShared?.sharedRootFolderId ?? null,
+            pgSharedFilesFolderId: existingShared?.sharedFilesFolderId ?? null,
+            pgSharedDocumentsFolderId: existingShared?.sharedDocumentsFolderId ?? null,
           });
           fsWorkspace = checked.workspace;
         }
@@ -1162,8 +1292,81 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
               workspaceFolderId: wsRoot.id,
               membersFolderId: membersContainer.id,
               sharedFolderId: sharedRoot.id,
+              sharedFilesFolderId: savedShared.sharedFilesFolderId,
+              sharedDocumentsFolderId: savedShared.sharedDocumentsFolderId,
               driveConnectionStatus: 'ready',
               driveAccountEmail: params.googleAccountId ?? existingConn?.googleAccountId ?? null,
+            });
+            const fsReadBack = await options.identityRegistry.getWorkspaceIdentity(
+              params.workspaceId
+            );
+            if (
+              !fsReadBack ||
+              fsReadBack.rootFolderId !== veyloRoot.id ||
+              fsReadBack.sharedFolderId !== sharedRoot.id ||
+              (fsReadBack.sharedFilesFolderId &&
+                fsReadBack.sharedFilesFolderId !== savedShared.sharedFilesFolderId) ||
+              (fsReadBack.sharedDocumentsFolderId &&
+                fsReadBack.sharedDocumentsFolderId !== savedShared.sharedDocumentsFolderId)
+            ) {
+              throw new DriveIdentityError(
+                409,
+                'DRIVE_IDENTITY_MISMATCH',
+                'Firestore workspace Drive identity read-back verification failed after provisioning.'
+              );
+            }
+          }
+
+          await persistAndVerifyFolderIdentity({
+            workspaceId: params.workspaceId,
+            folderType: 'root',
+            driveFolderId: veyloRoot.id,
+            parentFolderId: null,
+            folderName: WORKSPACE_ROOT_PARENT_NAME,
+          });
+          await persistAndVerifyFolderIdentity({
+            workspaceId: params.workspaceId,
+            folderType: 'workspace',
+            driveFolderId: wsRoot.id,
+            parentFolderId: wsRoot.id === veyloRoot.id ? null : veyloRoot.id,
+            folderName:
+              wsRoot.id === veyloRoot.id
+                ? WORKSPACE_ROOT_PARENT_NAME
+                : `Workspace_${safeIdSegment(params.workspaceId)}`,
+          });
+          await persistAndVerifyFolderIdentity({
+            workspaceId: params.workspaceId,
+            folderType: 'members',
+            driveFolderId: membersContainer.id,
+            parentFolderId: membersContainer.id === veyloRoot.id ? null : wsRoot.id,
+            folderName:
+              membersContainer.id === veyloRoot.id
+                ? WORKSPACE_ROOT_PARENT_NAME
+                : MEMBERS_CONTAINER_NAME,
+          });
+          await persistAndVerifyFolderIdentity({
+            workspaceId: params.workspaceId,
+            folderType: 'shared',
+            driveFolderId: savedShared.sharedRootFolderId!,
+            parentFolderId: wsRoot.id,
+            folderName: WORKSPACE_SHARED_CONTAINER_NAME,
+          });
+          if (savedShared.sharedFilesFolderId) {
+            await persistAndVerifyFolderIdentity({
+              workspaceId: params.workspaceId,
+              folderType: 'shared_files',
+              driveFolderId: savedShared.sharedFilesFolderId,
+              parentFolderId: savedShared.sharedRootFolderId,
+              folderName: 'SharedFiles',
+            });
+          }
+          if (savedShared.sharedDocumentsFolderId) {
+            await persistAndVerifyFolderIdentity({
+              workspaceId: params.workspaceId,
+              folderType: 'shared_documents',
+              driveFolderId: savedShared.sharedDocumentsFolderId,
+              parentFolderId: savedShared.sharedRootFolderId,
+              folderName: 'SharedDocuments',
             });
           }
 
@@ -1935,6 +2138,8 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
             pgWorkspaceFolderId: conn.workspaceRootFolderId,
             pgMembersFolderId: conn.membersFolderId,
             pgSharedFolderId: snapshot.sharedFolders?.sharedRootFolderId ?? null,
+            pgSharedFilesFolderId: snapshot.sharedFolders?.sharedFilesFolderId ?? null,
+            pgSharedDocumentsFolderId: snapshot.sharedFolders?.sharedDocumentsFolderId ?? null,
           });
           fsWorkspace = checked.workspace;
         }
@@ -2071,13 +2276,57 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
                 sharedDocumentsFolderId: sharedSubIds.shared_documents,
                 verifiedAt: new Date(),
               });
-              if (options.identityRegistry && sharedRoot.id !== fsWorkspace?.sharedFolderId) {
+              if (options.identityRegistry) {
                 await options.identityRegistry.recordWorkspaceDriveIdentity({
                   workspaceId: params.workspaceId,
                   rootFolderId: veyloRoot.id,
                   workspaceFolderId: wsRoot.id,
                   membersFolderId: membersContainer.id,
                   sharedFolderId: savedShared.sharedRootFolderId,
+                  sharedFilesFolderId: savedShared.sharedFilesFolderId,
+                  sharedDocumentsFolderId: savedShared.sharedDocumentsFolderId,
+                  allowReplace: Boolean(
+                    sharedRoot.repairedFromMissingOrTrashed ||
+                      sharedSubIds.shared_files !== snapshot.sharedFolders?.sharedFilesFolderId ||
+                      sharedSubIds.shared_documents !==
+                        snapshot.sharedFolders?.sharedDocumentsFolderId
+                  ),
+                });
+              }
+              await persistAndVerifyFolderIdentity({
+                workspaceId: params.workspaceId,
+                folderType: 'shared',
+                driveFolderId: savedShared.sharedRootFolderId!,
+                parentFolderId: wsRoot.id,
+                folderName: WORKSPACE_SHARED_CONTAINER_NAME,
+                allowReplace: Boolean(sharedRoot.repairedFromMissingOrTrashed),
+              });
+              if (savedShared.sharedFilesFolderId) {
+                await persistAndVerifyFolderIdentity({
+                  workspaceId: params.workspaceId,
+                  folderType: 'shared_files',
+                  driveFolderId: savedShared.sharedFilesFolderId,
+                  parentFolderId: savedShared.sharedRootFolderId,
+                  folderName: 'SharedFiles',
+                  allowReplace: Boolean(
+                    sharedRoot.repairedFromMissingOrTrashed ||
+                      savedShared.sharedFilesFolderId !==
+                        snapshot.sharedFolders?.sharedFilesFolderId
+                  ),
+                });
+              }
+              if (savedShared.sharedDocumentsFolderId) {
+                await persistAndVerifyFolderIdentity({
+                  workspaceId: params.workspaceId,
+                  folderType: 'shared_documents',
+                  driveFolderId: savedShared.sharedDocumentsFolderId,
+                  parentFolderId: savedShared.sharedRootFolderId,
+                  folderName: 'SharedDocuments',
+                  allowReplace: Boolean(
+                    sharedRoot.repairedFromMissingOrTrashed ||
+                      savedShared.sharedDocumentsFolderId !==
+                        snapshot.sharedFolders?.sharedDocumentsFolderId
+                  ),
                 });
               }
             }
@@ -2311,6 +2560,27 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
                   newFolderId: journalEnsured.id,
                   parentFolderId: colEnsured.id,
                   action: journalEnsured.recovered ? 'recovered_by_app_properties' : 'recreated',
+                });
+              }
+
+              await persistAndVerifyFolderIdentity({
+                workspaceId: params.workspaceId,
+                ownerUid,
+                folderType: `collection:${colName}`,
+                driveFolderId: colEnsured.id,
+                parentFolderId: collectionParentId,
+                folderName: folderDisplayName,
+                allowReplace: Boolean(colEnsured.repairedFromMissingOrTrashed),
+              });
+              if (otherCollectionsParentId && isOther) {
+                await persistAndVerifyFolderIdentity({
+                  workspaceId: params.workspaceId,
+                  ownerUid,
+                  folderType: 'other_collections',
+                  driveFolderId: otherCollectionsParentId,
+                  parentFolderId: member.crmFolderId,
+                  folderName: 'OtherCollections',
+                  allowReplace: true,
                 });
               }
 
@@ -2593,12 +2863,81 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
         }
       }
 
+      if (options.identityRegistry) {
+        try {
+          await options.identityRegistry.assertPostgresMatchesFirestore({
+            workspaceId: params.workspaceId,
+            pgRootFolderId: conn.rootFolderId,
+            pgWorkspaceFolderId: conn.workspaceRootFolderId,
+            pgMembersFolderId: conn.membersFolderId,
+            pgSharedFolderId: snapshot.sharedFolders?.sharedRootFolderId ?? null,
+            pgSharedFilesFolderId: snapshot.sharedFolders?.sharedFilesFolderId ?? null,
+            pgSharedDocumentsFolderId: snapshot.sharedFolders?.sharedDocumentsFolderId ?? null,
+          });
+          for (const member of snapshot.memberFolders) {
+            if (member.provisionStatus !== 'completed') continue;
+            await options.identityRegistry.assertPostgresMatchesFirestore({
+              workspaceId: params.workspaceId,
+              firebaseUid: member.userId,
+              pgUserDriveFolderId: member.memberRootFolderId,
+              pgMemberSubfolders: {
+                crmFolderId: member.crmFolderId,
+                importsFolderId: member.importsFolderId,
+                attachmentsFolderId: member.attachmentsFolderId,
+                exportsFolderId: member.exportsFolderId,
+                documentsFolderId: member.documentsFolderId,
+              },
+            });
+          }
+        } catch (err) {
+          issues.push({
+            scope: 'workspace_root',
+            reason: err instanceof Error ? err.message : 'Cross-database identity mismatch detected.',
+          });
+        }
+      }
+
       return {
         ok: issues.length === 0,
         checkedAtIso: new Date().toISOString(),
         connectionStatus: conn.connectionStatus,
         issues,
       };
+    },
+
+    async resolveCanonicalFolderId(params: {
+      workspaceId: string;
+      ownerUid?: string | null;
+      folderType: string;
+    }): Promise<string | null> {
+      const folderKey = buildDriveFolderKey(params.ownerUid, params.folderType);
+      if (options.identityRegistry) {
+        const fsRec = await options.identityRegistry.getFolderIdentity(
+          params.workspaceId,
+          folderKey
+        );
+        const pgId = await repository.resolveFolderId(
+          params.workspaceId,
+          params.ownerUid,
+          params.folderType
+        );
+        if (fsRec?.driveFolderId && pgId && fsRec.driveFolderId !== pgId) {
+          throw new DriveIdentityError(
+            409,
+            'DRIVE_IDENTITY_MISMATCH',
+            `Cross-database Drive folder ID mismatch for "${folderKey}".`,
+            {
+              folderKey,
+              firestoreId: fsRec.driveFolderId,
+              postgresId: pgId,
+            }
+          );
+        }
+        if (fsRec?.driveFolderId) return fsRec.driveFolderId;
+        if (pgId) return pgId;
+        return null;
+      }
+      return repository.resolveFolderId(params.workspaceId, params.ownerUid, params.folderType);
     },
   };
 }

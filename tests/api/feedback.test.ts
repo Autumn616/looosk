@@ -6,6 +6,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../server.ts';
 import { createFeedbackService } from '../../src/lib/feedbackService.ts';
 import type { MasterAdminDirectoryService } from '../../src/lib/masterAdminUsers.ts';
+import { generateTotpCode } from '../../src/lib/totp.ts';
+
+const TEST_TOTP_SECRET = 'JBSWY3DPEHPK3PXP';
 
 // Minimal valid 1x1 PNG (67 bytes)
 const VALID_PNG_BASE64 =
@@ -69,7 +72,7 @@ describe('User Feedback & Bug Bounty Lifecycle API', () => {
     const app = await createApp({
       enableVite: false,
       masterSessionSecret: 'test-master-secret-32-chars-minimum!!',
-      masterTotpSecret: '',
+      masterTotpSecret: TEST_TOTP_SECRET,
       feedbackService,
       masterDirectoryService,
       verifyMasterToken: async (token) => {
@@ -199,11 +202,12 @@ describe('User Feedback & Bug Bounty Lifecycle API', () => {
     expect(submitted.status).toBe(201);
     const reportId = submitted.body.report.id as string;
 
-    // Verify Master 2FA session
+    // Verify Master 2FA session using real TOTP code (fallbackSecret bypass removed)
+    const totpCode = generateTotpCode(TEST_TOTP_SECRET);
     const twoFa = await request(app)
       .post('/api/master/verify-2fa')
       .set('Authorization', 'Bearer master-token')
-      .send({ fallbackSecret: 'test-master-secret-32-chars-minimum!!' });
+      .send({ totpCode });
     expect(twoFa.status).toBe(200);
     const setCookieHeader = twoFa.headers['set-cookie'];
     const cookie = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;

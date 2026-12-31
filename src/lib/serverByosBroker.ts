@@ -1208,7 +1208,9 @@ export function filterSnapshotForCallerVisibility(
   if (caller.isMaster || caller.role === 'master_admin' || caller.role === 'company_admin') {
     return snapshot;
   }
-  const staffMode = snapshot.workspace?.staffVisibilityMode || 'all';
+  const rawStaffMode = (snapshot.workspace as { staffVisibilityMode?: unknown } | undefined)
+    ?.staffVisibilityMode;
+  const staffMode: 'all' | 'assigned' = rawStaffMode === 'all' ? 'all' : 'assigned';
   const sanitizeNoteFields = <T extends Record<string, unknown>>(rec: T): T => {
     const clone = { ...rec };
     if ('privateWorkspaceNotes' in clone) {
@@ -1220,7 +1222,7 @@ export function filterSnapshotForCallerVisibility(
     return clone;
   };
   const isVisible = (rec: Record<string, unknown>): boolean => {
-    if (staffMode !== 'assigned') return true;
+    if (staffMode === 'all') return true;
     const owner = typeof rec.ownerId === 'string' ? rec.ownerId : '';
     const assigned = typeof rec.assignedToUid === 'string' ? rec.assignedToUid : '';
     const shared = Array.isArray(rec.sharedWithUids) ? rec.sharedWithUids : [];

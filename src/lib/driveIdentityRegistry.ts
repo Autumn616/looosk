@@ -12,6 +12,13 @@ export type DriveConnectionIdentityStatus =
 
 export type DriveFileLifecycleStatus = 'active' | 'pending_verification' | 'deleted';
 
+export type DriveFolderVerificationStatus =
+  | 'verified'
+  | 'missing'
+  | 'trashed'
+  | 'conflict'
+  | 'replaced';
+
 /**
  * Authoritative Drive identity mapping stored on `workspaces/{workspaceId}`.
  * Additive fields — preserves all existing SaaS, billing, license, and AI metadata.
@@ -22,6 +29,8 @@ export interface FirestoreWorkspaceDriveIdentity {
   workspaceFolderId: string | null;
   membersFolderId: string | null;
   sharedFolderId: string | null;
+  sharedFilesFolderId: string | null;
+  sharedDocumentsFolderId: string | null;
   driveConnectionStatus: DriveConnectionIdentityStatus;
   driveAccountEmail: string | null;
   driveIdentityUpdatedAt: string | null;
@@ -35,8 +44,34 @@ export interface FirestoreWorkspaceDriveIdentity {
 export interface FirestoreUserDriveIdentity {
   uid: string;
   workspaceId: string | null;
+  role: 'admin' | 'staff' | null;
   driveFolderId: string | null;
+  crmFolderId: string | null;
+  importsFolderId: string | null;
+  attachmentsFolderId: string | null;
+  exportsFolderId: string | null;
+  documentsFolderId: string | null;
   driveFolderUpdatedAt: string | null;
+}
+
+/**
+ * Structured authoritative Google Drive folder identity record stored at
+ * `workspaces/{workspaceId}/drive_folders/{folderKey}`.
+ * Stores actual Google Drive folder IDs only — folderName is diagnostic/display only.
+ */
+export interface FirestoreDriveFolderRecord {
+  workspaceId: string;
+  ownerUid: string | null;
+  folderKey: string;
+  folderType: string;
+  driveFolderId: string;
+  parentFolderId: string | null;
+  folderName: string;
+  previousDriveFolderId: string | null;
+  verificationStatus: DriveFolderVerificationStatus;
+  createdAt: string;
+  updatedAt: string;
+  verifiedAt: string | null;
 }
 
 /**
@@ -120,14 +155,20 @@ export interface IdentityDocSnapshot {
   data(): Record<string, unknown> | undefined;
 }
 
+export interface IdentityQuerySnapshot {
+  docs: Array<{ id: string; data(): Record<string, unknown> }>;
+}
+
 export interface IdentityDocRef {
   get(): Promise<IdentityDocSnapshot>;
   set(data: Record<string, unknown>, options?: { merge?: boolean }): Promise<unknown>;
   update?(data: Record<string, unknown>): Promise<unknown>;
+  collection?(name: string): IdentityCollectionRef;
 }
 
 export interface IdentityCollectionRef {
   doc(id: string): IdentityDocRef;
+  get?(): Promise<IdentityQuerySnapshot>;
 }
 
 export interface DriveIdentityFirestoreLike {
@@ -186,6 +227,8 @@ function parseWorkspaceDoc(
     workspaceFolderId: asNonEmptyString(raw.workspaceFolderId),
     membersFolderId: asNonEmptyString(raw.membersFolderId),
     sharedFolderId: asNonEmptyString(raw.sharedFolderId),
+    sharedFilesFolderId: asNonEmptyString(raw.sharedFilesFolderId),
+    sharedDocumentsFolderId: asNonEmptyString(raw.sharedDocumentsFolderId),
     driveConnectionStatus,
     driveAccountEmail: asNonEmptyString(raw.driveAccountEmail),
     driveIdentityUpdatedAt: asSafeIso(raw.driveIdentityUpdatedAt),
@@ -196,11 +239,54 @@ function parseUserDoc(
   firebaseUid: string,
   raw: Record<string, unknown>
 ): FirestoreUserDriveIdentity {
+  const roleRaw = asNonEmptyString(raw.role);
+  const role: 'admin' | 'staff' | null =
+    roleRaw === 'admin' || roleRaw === 'staff' ? roleRaw : null;
   return {
     uid: asNonEmptyString(raw.uid) ?? firebaseUid,
     workspaceId: asNonEmptyString(raw.workspaceId),
+    role,
     driveFolderId: asNonEmptyString(raw.driveFolderId),
+    crmFolderId: asNonEmptyString(raw.crmFolderId),
+    importsFolderId: asNonEmptyString(raw.importsFolderId),
+    attachmentsFolderId: asNonEmptyString(raw.attachmentsFolderId),
+    exportsFolderId: asNonEmptyString(raw.exportsFolderId),
+    documentsFolderId: asNonEmptyString(raw.documentsFolderId),
     driveFolderUpdatedAt: asSafeIso(raw.driveFolderUpdatedAt),
+  };
+}
+
+function parseFolderRecordDoc(
+  workspaceId: string,
+  folderKey: string,
+  raw: Record<string, unknown>
+): FirestoreDriveFolderRecord {
+  const statusRaw = asNonEmptyString(raw.verificationStatus);
+  const allowed: DriveFolderVerificationStatus[] = [
+    'verified',
+    'missing',
+    'trashed',
+    'conflict',
+    'replaced',
+  ];
+  const verificationStatus: DriveFolderVerificationStatus =
+    statusRaw && (allowed as string[]).includes(statusRaw)
+      ? (statusRaw as DriveFolderVerificationStatus)
+      : 'verified';
+  const nowIso = new Date().toISOString();
+  return {
+    workspaceId: asNonEmptyString(raw.workspaceId) ?? workspaceId,
+    ownerUid: asNonEmptyString(raw.ownerUid),
+    folderKey: asNonEmptyString(raw.folderKey) ?? folderKey,
+    folderType: asNonEmptyString(raw.folderType) ?? 'unknown',
+    driveFolderId: asNonEmptyString(raw.driveFolderId) ?? '',
+    parentFolderId: asNonEmptyString(raw.parentFolderId),
+    folderName: asNonEmptyString(raw.folderName) ?? '',
+    previousDriveFolderId: asNonEmptyString(raw.previousDriveFolderId),
+    verificationStatus,
+    createdAt: asSafeIso(raw.createdAt) ?? nowIso,
+    updatedAt: asSafeIso(raw.updatedAt) ?? nowIso,
+    verifiedAt: asSafeIso(raw.verifiedAt),
   };
 }
 
@@ -285,13 +371,15 @@ export interface DriveIdentityRegistry {
     workspaceFolderId?: string | null;
     membersFolderId?: string | null;
     sharedFolderId?: string | null;
+    sharedFilesFolderId?: string | null;
+    sharedDocumentsFolderId?: string | null;
     driveConnectionStatus?: DriveConnectionIdentityStatus;
     driveAccountEmail?: string | null;
     allowReplace?: boolean;
   }): Promise<FirestoreWorkspaceDriveIdentity>;
 
   /**
-   * Persist verified canonical user Drive folder ID on `users/{firebaseUid}`.
+   * Persist verified canonical user Drive folder ID and subfolder IDs on `users/{firebaseUid}`.
    * Refuses to silently overwrite a different established `driveFolderId` or move a user
    * across workspaces unless `allowReplace: true` is explicitly passed.
    */
@@ -300,8 +388,38 @@ export interface DriveIdentityRegistry {
     workspaceId: string;
     driveFolderId: string;
     role?: 'admin' | 'staff';
+    crmFolderId?: string | null;
+    importsFolderId?: string | null;
+    attachmentsFolderId?: string | null;
+    exportsFolderId?: string | null;
+    documentsFolderId?: string | null;
     allowReplace?: boolean;
   }): Promise<FirestoreUserDriveIdentity>;
+
+  /**
+   * Persist a structured canonical folder identity entry at
+   * `workspaces/{workspaceId}/drive_folders/{folderKey}`.
+   * Refuses to silently overwrite a different established `driveFolderId` unless `allowReplace: true`.
+   */
+  recordFolderIdentity(params: {
+    workspaceId: string;
+    folderKey: string;
+    ownerUid?: string | null;
+    folderType: string;
+    driveFolderId: string;
+    parentFolderId?: string | null;
+    folderName: string;
+    verificationStatus?: DriveFolderVerificationStatus;
+    verifiedAt?: string | null;
+    allowReplace?: boolean;
+  }): Promise<FirestoreDriveFolderRecord | null>;
+
+  getFolderIdentity(
+    workspaceId: string,
+    folderKey: string
+  ): Promise<FirestoreDriveFolderRecord | null>;
+
+  listWorkspaceFolderIdentities(workspaceId: string): Promise<FirestoreDriveFolderRecord[]>;
 
   /**
    * Register or update canonical file metadata at `workspace_drive_files/{driveFileId}`.
@@ -354,8 +472,18 @@ export interface DriveIdentityRegistry {
     pgWorkspaceFolderId?: string | null;
     pgMembersFolderId?: string | null;
     pgSharedFolderId?: string | null;
+    pgSharedFilesFolderId?: string | null;
+    pgSharedDocumentsFolderId?: string | null;
     firebaseUid?: string | null;
     pgUserDriveFolderId?: string | null;
+    pgMemberSubfolders?: {
+      crmFolderId?: string | null;
+      importsFolderId?: string | null;
+      attachmentsFolderId?: string | null;
+      exportsFolderId?: string | null;
+      documentsFolderId?: string | null;
+    };
+    folderChecks?: Array<{ folderKey: string; pgDriveFolderId: string | null }>;
   }): Promise<{
     workspace: FirestoreWorkspaceDriveIdentity | null;
     user: FirestoreUserDriveIdentity | null;
@@ -479,6 +607,14 @@ export function createDriveIdentityRegistry(
       if (params.sharedFolderId !== undefined) {
         patch.sharedFolderId = params.sharedFolderId ?? existing?.sharedFolderId ?? null;
       }
+      if (params.sharedFilesFolderId !== undefined) {
+        patch.sharedFilesFolderId =
+          params.sharedFilesFolderId ?? existing?.sharedFilesFolderId ?? null;
+      }
+      if (params.sharedDocumentsFolderId !== undefined) {
+        patch.sharedDocumentsFolderId =
+          params.sharedDocumentsFolderId ?? existing?.sharedDocumentsFolderId ?? null;
+      }
       if (params.driveConnectionStatus !== undefined) {
         patch.driveConnectionStatus = params.driveConnectionStatus;
       }
@@ -550,9 +686,139 @@ export function createDriveIdentityRegistry(
       if (params.role && !asNonEmptyString(existingData.role)) {
         patch.role = params.role;
       }
+      if (params.crmFolderId !== undefined) {
+        patch.crmFolderId = params.crmFolderId ?? existing?.crmFolderId ?? null;
+      }
+      if (params.importsFolderId !== undefined) {
+        patch.importsFolderId = params.importsFolderId ?? existing?.importsFolderId ?? null;
+      }
+      if (params.attachmentsFolderId !== undefined) {
+        patch.attachmentsFolderId =
+          params.attachmentsFolderId ?? existing?.attachmentsFolderId ?? null;
+      }
+      if (params.exportsFolderId !== undefined) {
+        patch.exportsFolderId = params.exportsFolderId ?? existing?.exportsFolderId ?? null;
+      }
+      if (params.documentsFolderId !== undefined) {
+        patch.documentsFolderId = params.documentsFolderId ?? existing?.documentsFolderId ?? null;
+      }
       await ref.set(patch, { merge: true });
       const merged: Record<string, unknown> = { ...existingData, ...patch };
       return parseUserDoc(params.firebaseUid, merged);
+    },
+
+    async recordFolderIdentity(params) {
+      if (
+        !isSafeDocId(params.workspaceId) ||
+        !isSafeDocId(params.folderKey) ||
+        !isSafeDocId(params.driveFolderId)
+      ) {
+        throw new DriveIdentityError(
+          400,
+          'DRIVE_IDENTITY_INVALID_ID',
+          'Invalid workspaceId, folderKey, or driveFolderId format.'
+        );
+      }
+      if (
+        params.driveFolderId === params.workspaceId ||
+        (params.ownerUid && params.driveFolderId === params.ownerUid)
+      ) {
+        throw new DriveIdentityError(
+          400,
+          'DRIVE_IDENTITY_INVALID_ID',
+          'driveFolderId must be an actual Google Drive folder ID, never a workspaceId or Firebase UID.'
+        );
+      }
+      const db = getDbOrThrow();
+      const wsRef = db.collection('workspaces').doc(params.workspaceId);
+      if (typeof wsRef.collection !== 'function') {
+        return null;
+      }
+      const ref = wsRef.collection('drive_folders').doc(params.folderKey);
+      const snap = await ref.get();
+      const existingData = snap.exists ? snap.data() || {} : {};
+      const existing = snap.exists
+        ? parseFolderRecordDoc(params.workspaceId, params.folderKey, existingData)
+        : null;
+
+      if (
+        !params.allowReplace &&
+        existing &&
+        existing.driveFolderId &&
+        existing.driveFolderId !== params.driveFolderId
+      ) {
+        throw new DriveIdentityError(
+          409,
+          'DRIVE_IDENTITY_FOLDER_ALREADY_BOUND',
+          `Folder "${params.folderKey}" already has a different canonical driveFolderId registered in Firestore. Refusing to silently overwrite.`,
+          {
+            workspaceId: params.workspaceId,
+            folderKey: params.folderKey,
+            existingDriveFolderId: existing.driveFolderId,
+            attemptedDriveFolderId: params.driveFolderId,
+          }
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      const replaced =
+        Boolean(existing?.driveFolderId) && existing!.driveFolderId !== params.driveFolderId;
+      const doc: FirestoreDriveFolderRecord = {
+        workspaceId: params.workspaceId,
+        ownerUid: params.ownerUid ?? existing?.ownerUid ?? null,
+        folderKey: params.folderKey,
+        folderType: params.folderType,
+        driveFolderId: params.driveFolderId,
+        parentFolderId:
+          params.parentFolderId !== undefined
+            ? params.parentFolderId
+            : existing?.parentFolderId ?? null,
+        folderName: params.folderName,
+        previousDriveFolderId: replaced
+          ? existing!.driveFolderId
+          : existing?.previousDriveFolderId ?? null,
+        verificationStatus: params.verificationStatus ?? 'verified',
+        createdAt: existing?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+        verifiedAt: params.verifiedAt ?? nowIso,
+      };
+      await ref.set(doc as unknown as Record<string, unknown>, { merge: true });
+      return doc;
+    },
+
+    async getFolderIdentity(workspaceId, folderKey) {
+      if (!isSafeDocId(workspaceId) || !isSafeDocId(folderKey)) {
+        throw new DriveIdentityError(
+          400,
+          'DRIVE_IDENTITY_INVALID_ID',
+          'Invalid workspaceId or folderKey format.'
+        );
+      }
+      const db = getDbOrThrow();
+      const wsRef = db.collection('workspaces').doc(workspaceId);
+      if (typeof wsRef.collection !== 'function') {
+        return null;
+      }
+      const snap = await wsRef.collection('drive_folders').doc(folderKey).get();
+      if (!snap.exists) return null;
+      return parseFolderRecordDoc(workspaceId, folderKey, snap.data() || {});
+    },
+
+    async listWorkspaceFolderIdentities(workspaceId) {
+      if (!isSafeDocId(workspaceId)) {
+        throw new DriveIdentityError(400, 'DRIVE_IDENTITY_INVALID_ID', 'Invalid workspaceId format.');
+      }
+      const db = getDbOrThrow();
+      const wsRef = db.collection('workspaces').doc(workspaceId);
+      if (typeof wsRef.collection !== 'function') {
+        return [];
+      }
+      const sub = wsRef.collection('drive_folders');
+      if (typeof sub.get !== 'function') {
+        return [];
+      }
+      const snap = await sub.get();
+      return snap.docs.map((d) => parseFolderRecordDoc(workspaceId, d.id, d.data() || {}));
     },
 
     async registerCanonicalDriveFile(input) {
@@ -800,6 +1066,38 @@ export function createDriveIdentityRegistry(
             }
           );
         }
+        if (
+          workspace.sharedFilesFolderId &&
+          params.pgSharedFilesFolderId &&
+          workspace.sharedFilesFolderId !== params.pgSharedFilesFolderId
+        ) {
+          throw new DriveIdentityError(
+            409,
+            'DRIVE_IDENTITY_MISMATCH',
+            'Stale PostgreSQL shared_files_folder_id disagrees with authoritative Firestore workspaces.sharedFilesFolderId.',
+            {
+              scope: 'sharedFilesFolderId',
+              firestoreId: workspace.sharedFilesFolderId,
+              postgresId: params.pgSharedFilesFolderId,
+            }
+          );
+        }
+        if (
+          workspace.sharedDocumentsFolderId &&
+          params.pgSharedDocumentsFolderId &&
+          workspace.sharedDocumentsFolderId !== params.pgSharedDocumentsFolderId
+        ) {
+          throw new DriveIdentityError(
+            409,
+            'DRIVE_IDENTITY_MISMATCH',
+            'Stale PostgreSQL shared_documents_folder_id disagrees with authoritative Firestore workspaces.sharedDocumentsFolderId.',
+            {
+              scope: 'sharedDocumentsFolderId',
+              firestoreId: workspace.sharedDocumentsFolderId,
+              postgresId: params.pgSharedDocumentsFolderId,
+            }
+          );
+        }
       }
 
       let user: FirestoreUserDriveIdentity | null = null;
@@ -829,6 +1127,64 @@ export function createDriveIdentityRegistry(
                 postgresId: params.pgUserDriveFolderId,
               }
             );
+          }
+          if (params.pgMemberSubfolders) {
+            const subChecks: Array<[string, string | null, string | null | undefined]> = [
+              ['crmFolderId', user.crmFolderId, params.pgMemberSubfolders.crmFolderId],
+              ['importsFolderId', user.importsFolderId, params.pgMemberSubfolders.importsFolderId],
+              [
+                'attachmentsFolderId',
+                user.attachmentsFolderId,
+                params.pgMemberSubfolders.attachmentsFolderId,
+              ],
+              ['exportsFolderId', user.exportsFolderId, params.pgMemberSubfolders.exportsFolderId],
+              [
+                'documentsFolderId',
+                user.documentsFolderId,
+                params.pgMemberSubfolders.documentsFolderId,
+              ],
+            ];
+            for (const [scope, fsId, pgId] of subChecks) {
+              if (fsId && pgId && fsId !== pgId) {
+                throw new DriveIdentityError(
+                  409,
+                  'DRIVE_IDENTITY_MISMATCH',
+                  `Stale PostgreSQL ${scope} disagrees with authoritative Firestore users.${scope}.`,
+                  {
+                    scope,
+                    firebaseUid: params.firebaseUid,
+                    firestoreId: fsId,
+                    postgresId: pgId,
+                  }
+                );
+              }
+            }
+          }
+        }
+      }
+
+      if (params.folderChecks && params.folderChecks.length > 0) {
+        const db = getDbOrThrow();
+        const wsRef = db.collection('workspaces').doc(params.workspaceId);
+        if (typeof wsRef.collection === 'function') {
+          const folderCol = wsRef.collection('drive_folders');
+          for (const check of params.folderChecks) {
+            if (!check.pgDriveFolderId || !isSafeDocId(check.folderKey)) continue;
+            const snap = await folderCol.doc(check.folderKey).get();
+            if (!snap.exists) continue;
+            const rec = parseFolderRecordDoc(params.workspaceId, check.folderKey, snap.data() || {});
+            if (rec.driveFolderId && rec.driveFolderId !== check.pgDriveFolderId) {
+              throw new DriveIdentityError(
+                409,
+                'DRIVE_IDENTITY_MISMATCH',
+                `Stale PostgreSQL folder ID for "${check.folderKey}" disagrees with authoritative Firestore drive_folders record.`,
+                {
+                  scope: `drive_folders:${check.folderKey}`,
+                  firestoreId: rec.driveFolderId,
+                  postgresId: check.pgDriveFolderId,
+                }
+              );
+            }
           }
         }
       }
@@ -946,43 +1302,57 @@ export function createInMemoryDriveIdentityFirestore(): DriveIdentityFirestoreLi
   dump(collectionName: string): Map<string, Record<string, unknown>>;
 } {
   const store = new Map<string, Map<string, Record<string, unknown>>>();
-  const getCol = (name: string) => {
-    let col = store.get(name);
+  const getCol = (pathKey: string) => {
+    let col = store.get(pathKey);
     if (!col) {
       col = new Map();
-      store.set(name, col);
+      store.set(pathKey, col);
     }
     return col;
+  };
+  const makeCollectionRef = (pathKey: string): IdentityCollectionRef => {
+    const col = getCol(pathKey);
+    return {
+      doc(id: string): IdentityDocRef {
+        return {
+          async get(): Promise<IdentityDocSnapshot> {
+            const entry = col.get(id);
+            return {
+              exists: entry !== undefined,
+              data: () => (entry ? structuredClone(entry) : undefined),
+            };
+          },
+          async set(data: Record<string, unknown>, opts?: { merge?: boolean }) {
+            if (opts?.merge && col.has(id)) {
+              col.set(id, { ...col.get(id)!, ...structuredClone(data) });
+            } else {
+              col.set(id, structuredClone(data));
+            }
+          },
+          async update(data: Record<string, unknown>) {
+            const prev = col.get(id);
+            if (!prev) throw new Error(`Document ${pathKey}/${id} does not exist`);
+            col.set(id, { ...prev, ...structuredClone(data) });
+          },
+          collection(subName: string): IdentityCollectionRef {
+            return makeCollectionRef(`${pathKey}/${id}/${subName}`);
+          },
+        };
+      },
+      async get(): Promise<IdentityQuerySnapshot> {
+        return {
+          docs: Array.from(col.entries()).map(([id, data]) => ({
+            id,
+            data: () => structuredClone(data),
+          })),
+        };
+      },
+    };
   };
   return {
     dump: (collectionName: string) => getCol(collectionName),
     collection(name: string): IdentityCollectionRef {
-      const col = getCol(name);
-      return {
-        doc(id: string): IdentityDocRef {
-          return {
-            async get(): Promise<IdentityDocSnapshot> {
-              const entry = col.get(id);
-              return {
-                exists: entry !== undefined,
-                data: () => (entry ? structuredClone(entry) : undefined),
-              };
-            },
-            async set(data: Record<string, unknown>, opts?: { merge?: boolean }) {
-              if (opts?.merge && col.has(id)) {
-                col.set(id, { ...col.get(id)!, ...structuredClone(data) });
-              } else {
-                col.set(id, structuredClone(data));
-              }
-            },
-            async update(data: Record<string, unknown>) {
-              const prev = col.get(id);
-              if (!prev) throw new Error(`Document ${name}/${id} does not exist`);
-              col.set(id, { ...prev, ...structuredClone(data) });
-            },
-          };
-        },
-      };
+      return makeCollectionRef(name);
     },
   };
 }
