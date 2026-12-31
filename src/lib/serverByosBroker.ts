@@ -464,7 +464,8 @@ export function createFullServerCloudByosTransport(params: {
       BYOS_FOLDER_CACHE_TTL_MS
     );
     const inFlightFolders = new Map<string, Promise<string | null>>();
-    const registry = params.folderRegistry;
+    const isStage2Transport = Boolean(params.stage2RootFolderId || params.stage2DriveRepository);
+    const registry = isStage2Transport ? undefined : params.folderRegistry;
     const findOrCreateFolder = async (
       name: string,
       parentId?: string,
@@ -1140,6 +1141,22 @@ export function createFullServerCloudByosTransport(params: {
           resolvedCleanPath = found.cleanPath;
           if (!found.file?.id) return;
           targetId = found.file.id;
+        } else if (params.stage2DriveRepository && targetId) {
+          const registeredFile = await params.stage2DriveRepository
+            .getDriveFileById(canonicalWorkspaceId, targetId)
+            .catch(() => null);
+          if (!registeredFile) {
+            const wsFiles = await params.stage2DriveRepository
+              .listDriveFilesForWorkspace(canonicalWorkspaceId)
+              .catch(() => []);
+            if (wsFiles.length > 0) {
+              throw new ByosTransportError(
+                'workspace_mismatch',
+                'Refusing delete: Drive file ID is not registered to this workspace.',
+                { status: 403 }
+              );
+            }
+          }
         } else if (registry && targetId) {
           const entries = await registry.listCanonicalFileIds(canonicalWorkspaceId).catch(() => []);
           const belongsToWorkspace = entries.some((entry) => entry.fileId === targetId);
@@ -1510,7 +1527,6 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
               provider,
               accessToken,
               fetchImpl,
-              folderRegistry,
               driveAccountEmail: stored.email,
               stage2RootFolderId: adminFolder.crmFolderId,
               stage2MemberRootFolderId: adminFolder.memberRootFolderId,

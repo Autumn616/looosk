@@ -1610,6 +1610,41 @@ export function CrmWorkspace() {
             </div>
           )}
 
+        {!demoEntryActive &&
+          Boolean(user) &&
+          !needsEmailVerification &&
+          effectiveIsAdmin &&
+          syncUiState.postgresAvailable &&
+          !syncUiState.restoreError &&
+          syncUiState.restoreDegraded &&
+          syncUiState.cloudError && (
+            <div
+              role="alert"
+              data-testid="drive-degraded-banner"
+              className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-xl text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+                <div className="min-w-0">
+                  <p className="font-semibold text-amber-950 dark:text-amber-100">
+                    Google Drive Recovery Degraded
+                  </p>
+                  <p className="text-amber-900 dark:text-amber-200 mt-0.5 leading-relaxed">
+                    {syncUiState.cloudError.message}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid="retry-drive-recovery-btn"
+                onClick={() => void actions.refreshSyncState()}
+                className="studio-press h-8 px-3.5 bg-amber-700 hover:bg-amber-800 text-white font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Retry Check
+              </button>
+            </div>
+          )}
+
         {!demoEntryActive && storageQuotaWarning?.exceeded && (
           <div
             role="alert"

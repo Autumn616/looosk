@@ -251,6 +251,16 @@ export interface Stage2CollectionManifest {
   manifestChecksum: string;
 }
 
+export interface Stage2SchedulerTelemetry {
+  schedulerActive: boolean;
+  runningCycle: boolean;
+  pollIntervalMs: number;
+  lastCycleStartedAt: string | null;
+  lastCycleSucceededAt: string | null;
+  lastCycleFailedAt: string | null;
+  lastCycleErrorCode: string | null;
+}
+
 export interface Stage2DriveSyncStatus {
   workspaceId: string;
   postgresStatus: 'available' | 'unavailable';
@@ -267,6 +277,7 @@ export interface Stage2DriveSyncStatus {
   lastError: string | null;
   parquetCodec: ParquetCodecName;
   collections: WorkspaceDriveCollectionSyncRecord[];
+  scheduler?: Stage2SchedulerTelemetry;
 }
 
 export interface Stage2DriveSyncResult {
@@ -599,6 +610,21 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
   const localLocks = new Map<string, Promise<unknown>>();
   let pollerTimer: ReturnType<typeof setInterval> | null = null;
   let runningCycle = false;
+  let lastCycleStartedAt: string | null = null;
+  let lastCycleSucceededAt: string | null = null;
+  let lastCycleFailedAt: string | null = null;
+  let lastCycleErrorCode: string | null = null;
+
+  const sanitizeCycleErrorCode = (raw: unknown): string => {
+    const candidate = String(raw ?? '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_:-]/g, '_');
+    if (candidate && /^[A-Z0-9_:-]{1,64}$/.test(candidate)) {
+      return candidate;
+    }
+    return 'CYCLE_ERROR';
+  };
 
   const withWorkspaceLock = async <T>(
     workspaceId: string,
@@ -3670,16 +3696,50 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
       };
     },
 
+    getSchedulerTelemetry(): Stage2SchedulerTelemetry {
+      return {
+        schedulerActive: pollerTimer !== null,
+        runningCycle,
+        pollIntervalMs,
+        lastCycleStartedAt,
+        lastCycleSucceededAt,
+        lastCycleFailedAt,
+        lastCycleErrorCode,
+      };
+    },
+
     async runPendingSyncCycle(): Promise<Stage2DriveSyncResult[]> {
       if (runningCycle) return [];
       runningCycle = true;
+      lastCycleStartedAt = new Date(nowMs()).toISOString();
       try {
         const wsIds = await this.listWorkspacesWithPendingDriveSync(20);
         const results: Stage2DriveSyncResult[] = [];
         for (const wsId of wsIds) {
           results.push(await this.syncWorkspaceNow({ workspaceId: wsId }));
         }
+        const firstFailure = results.find(
+          (r) => Boolean(r.errorCode) || r.failedCollections.length > 0
+        );
+        const finishedAt = new Date(nowMs()).toISOString();
+        if (firstFailure) {
+          lastCycleFailedAt = finishedAt;
+          lastCycleErrorCode = sanitizeCycleErrorCode(
+            firstFailure.errorCode || 'COLLECTION_SYNC_FAILED'
+          );
+        } else {
+          lastCycleSucceededAt = finishedAt;
+          lastCycleErrorCode = null;
+        }
         return results;
+      } catch (err) {
+        lastCycleFailedAt = new Date(nowMs()).toISOString();
+        const errCode =
+          err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+            ? (err as { code: string }).code
+            : 'CYCLE_ERROR';
+        lastCycleErrorCode = sanitizeCycleErrorCode(errCode);
+        throw err;
       } finally {
         runningCycle = false;
       }

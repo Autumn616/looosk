@@ -651,7 +651,15 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       return;
     }
     try {
-      const summary = await deps.syncHub.getWorkspaceStatusSummary(workspaceId);
+      const [summary, stage2Status] = await Promise.all([
+        deps.syncHub.getWorkspaceStatusSummary(workspaceId),
+        deps.stage2DriveSyncEngine
+          ? deps.stage2DriveSyncEngine.getDriveSyncStatus(workspaceId).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const scheduler = deps.stage2DriveSyncEngine
+        ? deps.stage2DriveSyncEngine.getSchedulerTelemetry()
+        : null;
       res.json({
         ok: true,
         postgresConfigured: deps.postgresConfigured,
@@ -664,6 +672,25 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         archivalStatus: summary.state.archivalStatus,
         lastVerifiedAt: summary.state.lastVerifiedAt,
         lastError: summary.state.lastError,
+        ...(stage2Status
+          ? {
+              stage2Drive: {
+                driveConnectionStatus: stage2Status.driveConnectionStatus,
+                driveSyncStatus: stage2Status.driveSyncStatus,
+                driveReconnectRequired: stage2Status.driveReconnectRequired,
+                lastAcceptedSeqNo: stage2Status.lastAcceptedSeqNo,
+                lastSyncedSeqNo: stage2Status.lastSyncedSeqNo,
+                pendingOpsCount: stage2Status.pendingOpsCount,
+                failedOpsCount: stage2Status.failedOpsCount,
+                syncedOpsCount: stage2Status.syncedOpsCount,
+                lastVerifiedDriveSaveAt: stage2Status.lastVerifiedDriveSaveAt,
+                nextRetryAt: stage2Status.nextRetryAt,
+                lastError: stage2Status.lastError,
+                parquetCodec: stage2Status.parquetCodec,
+              },
+            }
+          : {}),
+        scheduler,
         recentTimings: globalSyncTimingRecorder.getRecentForWorkspace(workspaceId, 50),
       });
     } catch (err) {
@@ -2137,18 +2164,31 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         restored = await promise;
       }
 
+      const restoredObj = (restored && typeof restored === 'object' ? restored : {}) as Record<
+        string,
+        unknown
+      >;
+      const restoredCloudError =
+        restoredObj.cloudError &&
+        typeof restoredObj.cloudError === 'object' &&
+        'code' in (restoredObj.cloudError as Record<string, unknown>)
+          ? (restoredObj.cloudError as { code: string; message: string })
+          : null;
+      const isDegraded = Boolean(restoredObj.degraded || restoredCloudError);
+
       globalSyncTimingRecorder.record({
         requestId: restoreReqId,
         workspaceId,
         stage: 'workspace_readiness',
         durationMs: 0,
-        outcome: 'ok',
-        errorCode: null,
+        outcome: isDegraded ? 'error' : 'ok',
+        errorCode: restoredCloudError ? restoredCloudError.code : null,
       });
 
       res.json({
         ok: true,
-        ...(restored as Record<string, unknown>),
+        ...restoredObj,
+        degraded: isDegraded,
       });
     } catch (err) {
       handleSyncRouteError(res, err, 'Unable to restore workspace data.');
@@ -2596,6 +2636,7 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       res.json({
         ok: true,
         ...status,
+        ...(isAdmin ? { scheduler: deps.stage2DriveSyncEngine.getSchedulerTelemetry() } : {}),
       });
     } catch (err) {
       handleSyncRouteError(res, err, 'Unable to read Google Drive synchronization status.');

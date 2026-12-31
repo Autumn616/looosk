@@ -207,8 +207,19 @@ export async function syncDodoProductPrices(params?: {
           syncedCount += 1;
         } else {
           failedCount += 1;
+          const rawErrBody = await resp.text().catch(() => '');
+          const safeBody = rawErrBody
+            ? redactSecretsForLog(rawErrBody)
+                .replaceAll(apiKey, '[REDACTED]')
+                .replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 240)
+            : '';
           logger.warn(
-            `[billing] Failed to sync product ${item.productId} (HTTP ${resp.status})`
+            `[billing] Failed to sync product ${item.productId} (HTTP ${resp.status})${
+              safeBody ? `: ${safeBody}` : ''
+            }`
           );
         }
       } catch (err) {

@@ -412,6 +412,9 @@ export interface WorkspaceSyncUiState {
   sseConnected: boolean;
   openConflicts: SyncConflictUiRecord[];
   restoreError?: string | null;
+  restoreDegraded?: boolean;
+  cloudError?: { code: string; message: string } | null;
+  restoreStatus?: 'verified_drive' | 'postgres_only_degraded' | 'postgres_only' | null;
   pendingMemoryDraftsCount?: number;
   driveConnectionStatus?: string | null;
   driveSyncStatus?: 'idle' | 'pending' | 'syncing' | 'synced' | 'failed' | 'needs_reconnect' | null;

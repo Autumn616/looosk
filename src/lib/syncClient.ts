@@ -86,6 +86,8 @@ export interface RestoreApiResponse {
   pendingRecords?: RestorePendingRecordLike[];
   openConflicts: SyncConflictUiRecord[];
   cloudError: { code: string; message: string } | null;
+  degraded?: boolean;
+  restoreStatus?: 'verified_drive' | 'postgres_only_degraded' | 'postgres_only';
 }
 
 export interface DirectCommitInput {
@@ -321,6 +323,9 @@ export class WorkspaceSyncController {
     Map<string, Promise<DirectCommitResult>>
   >();
   private restoreError: string | null = null;
+  private restoreDegraded = false;
+  private cloudError: { code: string; message: string } | null = null;
+  private restoreStatus: 'verified_drive' | 'postgres_only_degraded' | 'postgres_only' | null = null;
   private hasCompletedInitialRestore = false;
 
   private destroyed = false;
@@ -557,6 +562,9 @@ export class WorkspaceSyncController {
     pendingMemoryDraftsCount: number;
     postgresAvailable: boolean;
     restoreError: string | null;
+    restoreDegraded: boolean;
+    cloudError: { code: string; message: string } | null;
+    restoreStatus: 'verified_drive' | 'postgres_only_degraded' | 'postgres_only' | null;
     hasCompletedInitialRestore: boolean;
   } {
     const pendingMemoryDraftsCount = this.getDirectPendingCount();
@@ -567,6 +575,9 @@ export class WorkspaceSyncController {
       pendingMemoryDraftsCount,
       postgresAvailable: this.postgresAvailable,
       restoreError: this.restoreError,
+      restoreDegraded: this.restoreDegraded,
+      cloudError: this.cloudError,
+      restoreStatus: this.restoreStatus,
       hasCompletedInitialRestore: this.hasCompletedInitialRestore,
     };
   }
@@ -658,6 +669,9 @@ export class WorkspaceSyncController {
       sseConnected: this.sseConnected,
       openConflicts: this.openConflicts,
       restoreError: this.restoreError,
+      restoreDegraded: this.restoreDegraded,
+      cloudError: this.cloudError,
+      restoreStatus: this.restoreStatus,
       pendingMemoryDraftsCount: this.getDirectPendingCount(),
       driveConnectionStatus: this.driveConnectionStatus,
       driveSyncStatus: this.driveSyncStatus,
@@ -1783,6 +1797,15 @@ export class WorkspaceSyncController {
         this.syncPausedForPermanentError = false;
         this.permanentErrorCode = null;
         const data = (await resp.json()) as RestoreApiResponse;
+        this.cloudError = data.cloudError ?? null;
+        this.restoreDegraded = Boolean(data.degraded || data.cloudError);
+        this.restoreStatus =
+          data.restoreStatus ??
+          (data.cloudError
+            ? 'postgres_only_degraded'
+            : data.manifest
+              ? 'verified_drive'
+              : 'postgres_only');
         this.applyStatusStateFromServer(data.state, data.openConflicts || []);
 
         if (this.directMode || !this.opts.sqliteStore) {

@@ -166,6 +166,8 @@ export interface RestoreWorkspaceResult {
   pendingRecords: SyncRecordHead[];
   openConflicts: SyncConflictItem[];
   cloudError: { code: string; message: string } | null;
+  degraded?: boolean;
+  restoreStatus?: 'verified_drive' | 'postgres_only_degraded' | 'postgres_only';
 }
 
 // Canonical flat two-level filenames stored directly inside <ADMIN_UID> / <STAFF_UID>.
@@ -574,6 +576,49 @@ function classifyCloudArchiveError(err: unknown): {
     isAuthExpired: false,
     retryDelayMs: 60_000,
   };
+}
+
+function sanitizeRestoreCloudError(classified: { code: string; message: string }): {
+  code: string;
+  message: string;
+} {
+  switch (classified.code) {
+    case 'auth_expired':
+      return {
+        code: 'auth_expired',
+        message: 'Google Drive authorization expired. CRM data loaded from PostgreSQL; reconnect Google Drive in Workspace Settings.',
+      };
+    case 'rate_limited':
+      return {
+        code: 'rate_limited',
+        message: 'Google Drive rate limit reached during recovery. CRM data loaded from PostgreSQL.',
+      };
+    case 'quota_exceeded':
+      return {
+        code: 'quota_exceeded',
+        message: 'Google Drive storage quota exceeded. CRM data loaded from PostgreSQL.',
+      };
+    case 'conflict':
+      return {
+        code: 'conflict',
+        message: 'Google Drive folder or manifest conflict detected during recovery. CRM data loaded from PostgreSQL.',
+      };
+    case 'workspace_mismatch':
+      return {
+        code: 'workspace_mismatch',
+        message: 'Google Drive archive metadata did not match this workspace. CRM data loaded from PostgreSQL.',
+      };
+    case 'corrupted':
+      return {
+        code: 'corrupted',
+        message: 'Google Drive archive verification failed. CRM data loaded from PostgreSQL.',
+      };
+    default:
+      return {
+        code: classified.code || 'cloud_archive_failed',
+        message: 'Google Drive recovery could not be completed. CRM data loaded from PostgreSQL.',
+      };
+  }
 }
 
 export interface CloudArchiveEngineOptions {
@@ -1385,6 +1430,8 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
             pendingRecords: recs,
             openConflicts,
             cloudError: null,
+            degraded: false,
+            restoreStatus: 'postgres_only',
           };
         }
         const wsHead = allWsRecs
@@ -1451,12 +1498,15 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
           pendingRecords: visiblePendingRecords,
           openConflicts: visibleIncConflicts,
           cloudError: null,
+          degraded: false,
+          restoreStatus: 'postgres_only',
         };
       }
 
       const timingReqId = globalSyncTimingRecorder.newRequestId();
       let legacySnapshot: WorkspaceBackupSnapshot | null = null;
-      if (conn) {
+      const isStage2Ws = await options.syncHub.isStage2Workspace(params.workspaceId);
+      if (conn && !isStage2Ws) {
         try {
           manifest = await globalSyncTimingRecorder.measure(
             {
@@ -1498,7 +1548,7 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
           }
         } catch (err) {
           const classified = classifyCloudArchiveError(err);
-          cloudError = { code: classified.code, message: classified.message };
+          cloudError = sanitizeRestoreCloudError(classified);
           globalSyncTimingRecorder.record({
             requestId: timingReqId,
             workspaceId: params.workspaceId,
@@ -1589,6 +1639,13 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
         params.caller.role === 'master_admin' ||
         params.caller.role === 'company_admin';
 
+      const degraded = Boolean(cloudError);
+      const restoreStatus: RestoreWorkspaceResult['restoreStatus'] = cloudError
+        ? 'postgres_only_degraded'
+        : verifiedDoc || legacySnapshot
+          ? 'verified_drive'
+          : 'postgres_only';
+
       return {
         mode: 'full_reconcile',
         workspaceId: params.workspaceId,
@@ -1601,6 +1658,8 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
         pendingRecords: visiblePendingRecords,
         openConflicts: visibleFullConflicts,
         cloudError,
+        degraded,
+        restoreStatus,
       };
     },
 

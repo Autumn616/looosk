@@ -426,6 +426,65 @@ describe('billingPlans catalog and owner-excluded billing summaries', () => {
     expect(warns.join(' ')).not.toContain('dodo_super_secret_key_xyz');
   });
 
+  it('logs sanitized, length-bounded Dodo HTTP 422 response bodies without leaking secrets or altering request payloads', async () => {
+    const warns: string[] = [];
+    const logs: string[] = [];
+    const requests: Array<{ url: string; method?: string; body: Record<string, unknown> }> = [];
+    const secretKey = 'dodo_live_secret_token_98765';
+    const oversizedDetail = 'X'.repeat(400);
+
+    const res = await syncDodoProductPrices({
+      envOverride: {
+        DODO_ENV: 'live',
+        DODO_PAYMENTS_API_KEY: secretKey,
+        VITE_PLAN_STARTER_NAME: 'Starter Pass',
+        VITE_PRICE_STARTER_1Y: '39',
+        DODO_PRODUCT_STARTER: 'pdt_starter_422',
+      },
+      dodoFetch: async (url, init) => {
+        requests.push({
+          url: String(url),
+          method: init?.method,
+          body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown>,
+        });
+        return new Response(
+          JSON.stringify({
+            code: 'INVALID_PRICE',
+            message: `Invalid payload with Bearer super_bearer_tok and ${secretKey} ${oversizedDetail}`,
+          }),
+          { status: 422, headers: { 'Content-Type': 'application/json' } }
+        );
+      },
+      logger: {
+        log: (msg: string) => logs.push(msg),
+        warn: (msg: string) => warns.push(msg),
+      },
+    });
+
+    expect(res).toEqual({ syncedCount: 0, skippedCount: 5, failedCount: 1 });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({
+      url: 'https://live.dodopayments.com/products/pdt_starter_422',
+      method: 'PATCH',
+      body: {
+        name: 'Starter Pass',
+        price: {
+          price: 3900,
+          currency: 'USD',
+          discount: 0,
+          purchasing_power_parity: false,
+        },
+      },
+    });
+    expect(warns).toHaveLength(1);
+    expect(warns[0]).toContain('[billing] Failed to sync product pdt_starter_422 (HTTP 422):');
+    expect(warns[0]).toContain('INVALID_PRICE');
+    expect(warns[0]).not.toContain(secretKey);
+    expect(warns[0]).not.toContain('super_bearer_tok');
+    expect(warns[0].length).toBeLessThanOrEqual(320);
+    expect(logs).toEqual(['[billing] Synced 0 product prices to Dodo Payments']);
+  });
+
   it('computes optimal multi-pack extra seat bundles, auto-upgrades when cheaper, and caps at 500 seats', () => {
     const zeroMultiYear = calculateExtraSeatsBreakdown(0, 'multi-year', {});
     expect(zeroMultiYear).toMatchObject({
