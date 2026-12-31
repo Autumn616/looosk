@@ -120,7 +120,7 @@ export function canAccessAssignedRecord(
   sharedWithUids?: string[] | null
 ): boolean {
   if (!ctx.isCompanyStaff) return true;
-  if (staffVisibilityMode !== 'assigned') return true;
+  if (staffVisibilityMode === 'all') return true;
   if (!ctx.uid) return false;
   if (recordOwnerId === ctx.uid) return true;
   return Array.isArray(sharedWithUids) && sharedWithUids.includes(ctx.uid);
@@ -133,7 +133,7 @@ export function filterRecordsForStaffVisibility<
   ctx: UserAccessContext,
   staffVisibilityMode: 'all' | 'assigned' | undefined
 ): T[] {
-  if (!ctx.isCompanyStaff || staffVisibilityMode !== 'assigned') return records;
+  if (!ctx.isCompanyStaff || staffVisibilityMode === 'all') return records;
   if (!ctx.uid) return [];
   return records.filter(
     (item) =>
@@ -170,7 +170,7 @@ export function getRecordAccessLevel(
   if (inSharedList) {
     return 'edit';
   }
-  if (staffVisibilityMode !== 'assigned') {
+  if (staffVisibilityMode === 'all') {
     return 'edit';
   }
   return 'none';
@@ -195,7 +195,7 @@ export function canDeleteSharedRecord(
   if (!ctx.isCompanyStaff) return true;
   // View-only collaborators may never delete; in assigned mode only owner/admin may delete
   if (level === 'view' || level === 'none') return false;
-  return staffVisibilityMode !== 'assigned';
+  return staffVisibilityMode === 'all';
 }
 
 export function canInviteOrDeleteAdminStaff(

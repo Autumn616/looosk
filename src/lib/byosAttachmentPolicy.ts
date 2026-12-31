@@ -367,7 +367,7 @@ export function canCallerAccessLinkedEntity(
   existingLink?: Pick<CrmFileLink, 'uploadedByUid' | 'ownerId'> | null
 ): boolean {
   if (isCallerAdmin(caller)) return true;
-  const staffMode = snapshot.workspace?.staffVisibilityMode || 'all';
+  const staffMode = snapshot.workspace?.staffVisibilityMode === 'all' ? 'all' : 'assigned';
   if (staffMode !== 'assigned') return true;
 
   const entityType = normalizeLinkedEntityType(linkedEntityType);
@@ -424,7 +424,7 @@ export function filterVisibleFileLinksForCaller(
     ? snapshot.workspace.fileLinks
     : [];
   if (isCallerAdmin(caller)) return links;
-  if ((snapshot.workspace?.staffVisibilityMode || 'all') !== 'assigned') {
+  if (snapshot.workspace?.staffVisibilityMode === 'all') {
     return links;
   }
   return links.filter((link) =>

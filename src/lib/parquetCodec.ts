@@ -419,6 +419,9 @@ function encodeDefinitionLevels(levels: number[]): Buffer {
 }
 
 function decodeDefinitionLevels(buf: Buffer, offset: number, count: number): { levels: number[]; nextOffset: number } {
+  if (offset < 0 || offset + 4 > buf.length) {
+    throw new Error('Corrupt Parquet definition level header offset.');
+  }
   const byteLen = buf.readUInt32LE(offset);
   let pos = offset + 4;
   const end = pos + byteLen;
@@ -430,13 +433,22 @@ function decodeDefinitionLevels(buf: Buffer, offset: number, count: number): { l
     let shift = 0n;
     let header = 0n;
     while (true) {
+      if (pos >= end) {
+        throw new Error('Truncated Parquet definition level varint header.');
+      }
       const b = BigInt(buf[pos++]!);
       header |= (b & 0x7fn) << shift;
       if ((b & 0x80n) === 0n) break;
       shift += 7n;
+      if (shift > 70n) {
+        throw new Error('Parquet definition level varint overflow.');
+      }
     }
     if ((header & 1n) === 0n) {
       const runLen = Number(header >> 1n);
+      if (pos >= end) {
+        throw new Error('Truncated Parquet RLE definition level value byte.');
+      }
       const val = buf[pos++]! & 1;
       for (let k = 0; k < runLen && levels.length < count; k++) {
         levels.push(val);
@@ -444,6 +456,9 @@ function decodeDefinitionLevels(buf: Buffer, offset: number, count: number): { l
     } else {
       const numGroups = Number(header >> 1n);
       const totalPacked = numGroups * 8;
+      if (pos + numGroups > end) {
+        throw new Error('Truncated Parquet bit-packed definition level payload.');
+      }
       for (let g = 0; g < numGroups; g++) {
         const byte = buf[pos++]!;
         for (let bit = 0; bit < 8 && levels.length < count; bit++) {
@@ -452,6 +467,9 @@ function decodeDefinitionLevels(buf: Buffer, offset: number, count: number): { l
       }
       if (totalPacked === 0) break;
     }
+  }
+  if (levels.length !== count) {
+    throw new Error(`Corrupt Parquet definition levels: expected ${count}, got ${levels.length}.`);
   }
   return { levels, nextOffset: end };
 }
@@ -1040,6 +1058,11 @@ export function readParquetTable(raw: Uint8Array | Buffer): DecodedParquetTable 
 
       const nonNullCount = defLevels.reduce((sum, v) => sum + (v === 1 ? 1 : 0), 0);
       const nonNulls = decodePlainValues(chunk.physicalType, uncompressed, valuesOffset, nonNullCount);
+      if (nonNulls.length !== nonNullCount) {
+        throw new Error(
+          `Corrupt Parquet column "${chunk.name}": expected ${nonNullCount} non-null values, got ${nonNulls.length}.`
+        );
+      }
 
       const full: Array<string | number | bigint | boolean | null> = [];
       let ptr = 0;
@@ -1060,6 +1083,10 @@ export function readParquetTable(raw: Uint8Array | Buffer): DecodedParquetTable 
       }
       rows.push(row);
     }
+  }
+
+  if (rows.length !== numRows) {
+    throw new Error(`Corrupt Parquet file: metadata num_rows=${numRows}, decoded=${rows.length}.`);
   }
 
   return {

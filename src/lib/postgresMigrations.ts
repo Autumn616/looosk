@@ -450,6 +450,60 @@ export const POSTGRES_SYNC_MIGRATIONS: readonly PostgresMigrationDefinition[] = 
         ON drive_pull_audits (workspace_id, started_at DESC)`,
     ],
   },
+  {
+    version: 9,
+    name: '009_drive_folder_identity_registry',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS workspace_drive_folder_identities (
+        workspace_id TEXT NOT NULL REFERENCES workspace_drive_connections(workspace_id) ON DELETE RESTRICT,
+        folder_key TEXT NOT NULL,
+        owner_uid TEXT,
+        folder_type TEXT NOT NULL,
+        drive_folder_id TEXT NOT NULL,
+        parent_folder_id TEXT,
+        folder_name TEXT NOT NULL,
+        previous_drive_folder_id TEXT,
+        verification_status TEXT NOT NULL DEFAULT 'verified',
+        replaced_at TIMESTAMPTZ,
+        verified_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (workspace_id, folder_key)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_drive_folder_ids_lookup
+        ON workspace_drive_folder_identities (workspace_id, owner_uid, folder_type)`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_drive_folder_ids_drive_id
+        ON workspace_drive_folder_identities (workspace_id, drive_folder_id)`,
+    ],
+  },
+  {
+    version: 10,
+    name: '010_restoration_cooldown_and_tracking',
+    statements: [
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS last_hydrated_at TIMESTAMPTZ`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS hydration_status TEXT NOT NULL DEFAULT 'idle'`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS hydrated_watermark BIGINT NOT NULL DEFAULT 0`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS hydration_last_error TEXT`,
+      `CREATE TABLE IF NOT EXISTS workspace_drive_restoration_tasks (
+        workspace_id TEXT NOT NULL,
+        owner_uid TEXT NOT NULL,
+        collection_name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        restored_watermark BIGINT NOT NULL DEFAULT 0,
+        restored_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        verified_at TIMESTAMPTZ,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (workspace_id, owner_uid, collection_name)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_drive_restoration_tasks_status
+        ON workspace_drive_restoration_tasks (workspace_id, status)`,
+    ],
+  },
 ];
 
 export async function runPostgresSyncMigrations(
@@ -524,6 +578,8 @@ export const REQUIRED_SYNC_TABLES = [
   'workspace_shared_drive_folders',
   'workspace_drive_files',
   'workspace_drive_collection_sync',
+  'workspace_drive_folder_identities',
+  'workspace_drive_restoration_tasks',
   'oauth_pending_states',
   'drive_pull_audits',
 ] as const;

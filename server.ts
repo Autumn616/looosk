@@ -328,6 +328,7 @@ import {
 } from './src/lib/stage2DriveSyncEngine.ts';
 import { createSyncApiRouter } from './src/lib/syncApiRouter.ts';
 import { resolveDrivePersistenceIdleConfig } from './src/lib/drivePersistenceConfig.ts';
+import { validateProductionSecrets } from './src/lib/productionSecurityConfig.ts';
 import { globalSyncTimingRecorder } from './src/lib/syncTimingTelemetry.ts';
 import {
   AttachmentOrphanRecoveryRecord,
@@ -860,8 +861,6 @@ const contactRequestSchema = z
 const verify2faSchema = z
   .object({
     totpCode: z.string().trim().max(32).optional(),
-    fallbackSecret: z.string().trim().max(300).optional(),
-    useSessionFallback: z.boolean().optional(),
   })
   .strict();
 
@@ -881,8 +880,6 @@ const masterPlanActionSchema = z
     durationDays: z.number().int().min(0).max(3650).optional(),
     reason: z.string().trim().max(300).optional(),
     totpCode: z.string().trim().max(32).optional(),
-    fallbackSecret: z.string().trim().max(300).optional(),
-    useSessionFallback: z.boolean().optional(),
   })
   .strict();
 
@@ -890,8 +887,6 @@ const masterCancelEntitlementSchema = z
   .object({
     reason: z.string().trim().max(300).optional(),
     totpCode: z.string().trim().max(32).optional(),
-    fallbackSecret: z.string().trim().max(300).optional(),
-    useSessionFallback: z.boolean().optional(),
   })
   .strict();
 
@@ -2605,6 +2600,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   // Fail startup immediately if VEYLO_DRIVE_PERSISTENCE_IDLE_MINUTES is explicitly invalid.
   const drivePersistenceIdleConfig = resolveDrivePersistenceIdleConfig(process.env);
+  // Fail startup immediately in production when mandatory security secrets are missing.
+  validateProductionSecrets(process.env);
   const resolvedArchiveInactivityMs =
     typeof options.archiveInactivityMs === 'number' && options.archiveInactivityMs > 0
       ? options.archiveInactivityMs
@@ -4828,6 +4825,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     ''
   ).trim();
   const hasConfiguredSessionSecret = Boolean(rawSessionSecretEnv);
+  if (IS_PROD && !hasConfiguredSessionSecret) {
+    throw new Error('MASTER_SESSION_SECRET is required in production.');
+  }
   const masterSessionSecret =
     rawSessionSecretEnv || crypto.randomBytes(32).toString('hex');
   const configuredTotpSecret = (
@@ -4835,6 +4835,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     process.env.MASTER_TOTP_SECRET ??
     ''
   ).trim();
+  if (IS_PROD && !configuredTotpSecret) {
+    throw new Error('MASTER_TOTP_SECRET is required in production.');
+  }
   const bootstrapTotpSecret = configuredTotpSecret ? '' : generateBase32Secret(20);
   const totpReplayGuard = new TotpReplayGuard({ ttlMs: 90_000, redisPool });
   const twoFaLimiter =
@@ -4893,8 +4896,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   const verifyMasterSecondFactor = async (params: {
     uid: string;
     totpCode?: string;
-    fallbackSecret?: string;
-    useSessionFallback?: boolean;
   }): Promise<
     | { ok: true }
     | { ok: false; status: number; retryAfterSec?: number; error: string }
@@ -4934,7 +4935,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return { ok: true };
     }
 
-    // MASTER_TOTP_SECRET not configured yet -> allow suggested TOTP setup code OR MASTER_SESSION_SECRET fallback
+    // MASTER_TOTP_SECRET not configured yet (non-production only) -> allow ONLY the generated setup TOTP code
     if (cleanCode) {
       const verified = verifyTotpCode({ secret: activeSecret, code: cleanCode, window: 1 });
       if (!verified.valid || verified.matchedStep === null) {
@@ -4953,23 +4954,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return { ok: true };
     }
 
-    if (hasConfiguredSessionSecret && params.fallbackSecret?.trim()) {
-      if (constantTimeSecretEquals(params.fallbackSecret.trim(), masterSessionSecret)) {
-        return { ok: true };
-      }
-      await twoFaLimiter.recordAttempt(params.uid);
-      return { ok: false, status: 401, error: 'Invalid Master Session Secret fallback.' };
-    }
-
-    if (!hasConfiguredSessionSecret && params.useSessionFallback === true) {
-      return { ok: true };
-    }
-
     await twoFaLimiter.recordAttempt(params.uid);
     return {
       ok: false,
       status: 401,
-      error: 'Enter the 6-digit Authenticator code or configure MASTER_TOTP_SECRET.',
+      error: 'A valid 6-digit Authenticator code is required.',
     };
   };
 
@@ -4993,8 +4982,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const qrDataUrl = await renderQrCodeDataUrl(otpauthUri);
     res.json({
       configured: false,
-      fallbackAllowed: true,
-      hasSessionSecret: hasConfiguredSessionSecret,
+      fallbackAllowed: false,
       suggestedSecret: bootstrapTotpSecret,
       otpauthUri,
       qrDataUrl,
@@ -5015,8 +5003,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const check = await verifyMasterSecondFactor({
       uid: caller.uid,
       totpCode: parsed.data.totpCode,
-      fallbackSecret: parsed.data.fallbackSecret,
-      useSessionFallback: parsed.data.useSessionFallback,
     });
     if (!check.ok) {
       if (check.retryAfterSec) {
@@ -6865,8 +6851,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const secondFactor = await verifyMasterSecondFactor({
       uid: session.uid,
       totpCode: parsed.data.totpCode,
-      fallbackSecret: parsed.data.fallbackSecret,
-      useSessionFallback: parsed.data.useSessionFallback,
     });
     if (!secondFactor.ok) {
       if (secondFactor.retryAfterSec) {
@@ -6928,8 +6912,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const secondFactor = await verifyMasterSecondFactor({
         uid: session.uid,
         totpCode: parsed.data.totpCode,
-        fallbackSecret: parsed.data.fallbackSecret,
-        useSessionFallback: parsed.data.useSessionFallback,
       });
       if (!secondFactor.ok) {
         if (secondFactor.retryAfterSec) {
@@ -13045,7 +13027,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         displayName: parsed.data.displayName || caller.displayName,
       });
       await teamHubService.persistWorkspace(workspaceId);
-      let driveProvisionStatus: 'completed' | 'pending_drive_connection' | null = null;
+      let driveProvisionStatus: 'completed' | 'pending_drive_connection' | 'failed' | null = null;
       const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
       if (stage2Provisioner) {
         try {
@@ -13053,7 +13035,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           try {
             const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
             validToken = tokenCtx.accessToken;
-          } catch {
+          } catch (tokErr) {
+            const tokCode = tokErr instanceof ByosBrokerError ? tokErr.code : '';
+            if (tokCode !== 'BYOS_DISCONNECTED') {
+              throw tokErr;
+            }
             validToken = null;
           }
           const out = await stage2Provisioner.provisionMemberFolder({
@@ -13062,13 +13048,42 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             role: 'company_staff',
             accessToken: validToken,
           });
-          driveProvisionStatus = out.status;
+          if (out.status === 'pending_drive_connection') {
+            driveProvisionStatus = 'pending_drive_connection';
+          } else {
+            if (!out.workspaceRootFolderId || !out.memberFolder?.memberRootFolderId) {
+              throw new DriveFolderRepairError(
+                'DRIVE_FOLDER_REPAIR_REQUIRED',
+                'Staff Google Drive folder mapping could not be verified after invite redemption.'
+              );
+            }
+            driveProvisionStatus = 'completed';
+          }
         } catch (provErr) {
-          console.warn(
-            'Deferred Drive folder provisioning after team invite redeem:',
-            redactSecretsForLog(provErr instanceof Error ? provErr.message : String(provErr))
+          const safeMsg = redactSecretsForLog(
+            provErr instanceof Error ? provErr.message : String(provErr)
           );
-          driveProvisionStatus = 'pending_drive_connection';
+          console.error(
+            'Drive folder provisioning failed during team invite redeem:',
+            safeMsg
+          );
+          const errCode =
+            provErr instanceof DriveFolderRepairError ||
+            provErr instanceof WorkspaceDriveAccessError ||
+            provErr instanceof ByosBrokerError
+              ? provErr.code
+              : 'DRIVE_FOLDER_PROVISION_FAILED';
+          invalidateMemberAccessCache(workspaceId, caller.uid);
+          invalidateTeamBillingSyncCache(workspaceId);
+          res.status(503).json({
+            ok: false,
+            code: errCode,
+            error: `Member activated, but Google Drive folder provisioning failed: ${safeMsg}. Please retry folder provisioning.`,
+            retryable: true,
+            driveProvisionStatus: 'failed',
+            member,
+          });
+          return;
         }
       }
       invalidateMemberAccessCache(workspaceId, caller.uid);
@@ -15339,8 +15354,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       let fileLinks: CrmFileLink[] = [];
       if (postgresSyncHub) {
         try {
-          const recs = await postgresSyncHub.listRecordsSince(workspaceId, 0);
-          const linkRecs = recs.filter((r) => r.module === 'fileLinks' && !r.isDeleted);
+          const linkRecs = await postgresSyncHub.listRecordsByModule(workspaceId, 'fileLinks');
           const linkMap = new Map<string, Record<string, unknown>>();
           for (const lr of linkRecs) {
             linkMap.set(lr.recordId, lr.data);
@@ -15727,17 +15741,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return teamHubService.getEffectivePermissions(workspaceId, teamCaller);
       },
       getWorkspaceStaffVisibilityMode: async (workspaceId) => {
-        if (!syncHub) return 'all';
+        if (!syncHub) return 'assigned';
         try {
-          const recs = await syncHub.listRecordsSince(workspaceId, 0);
-          const wsRecs = recs.filter((r) => r.module === 'workspace' && !r.isDeleted);
-          const latest = wsRecs.reduce<(typeof wsRecs)[number] | null>(
-            (acc, cur) => (!acc || cur.lastSeqNo >= acc.lastSeqNo ? cur : acc),
-            null
-          );
-          return latest?.data?.staffVisibilityMode === 'assigned' ? 'assigned' : 'all';
+          const latest = await syncHub.getLatestWorkspaceSettingsRecord(workspaceId);
+          return latest?.data?.staffVisibilityMode === 'all' ? 'all' : 'assigned';
         } catch {
-          return 'all';
+          return 'assigned';
         }
       },
       verifyStreamTicketUser: async (workspaceId, userUid) => {

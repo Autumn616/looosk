@@ -9,7 +9,7 @@ import {
 } from './customRoleEnforcement.ts';
 import { canReopenDeal, isClosedDealStatus } from './dealLockSecurity.ts';
 import type { CloudArchiveEngine } from './cloudArchiveEngine.ts';
-import type { Stage2DriveSyncEngine } from './stage2DriveSyncEngine.ts';
+import type { Stage2DriveSyncEngine, WorkspaceHydrationResult } from './stage2DriveSyncEngine.ts';
 import {
   classifyPostgresError,
   PostgresUnavailableError,
@@ -224,6 +224,43 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
   const router = express.Router({ mergeParams: true });
 
   const inFlightRestores = new Map<string, Promise<unknown>>();
+  const inFlightHydrations = new Map<
+    string,
+    { scope: 'workspace' | 'member_and_shared'; actorUid: string; promise: Promise<WorkspaceHydrationResult> }
+  >();
+
+  const runCoordinatedHydration = async (params: {
+    workspaceId: string;
+    actorUid: string;
+    actorRole: string;
+    isMaster: boolean;
+    isAdmin: boolean;
+  }): Promise<WorkspaceHydrationResult> => {
+    const engine = deps.stage2DriveSyncEngine!;
+    const existing = inFlightHydrations.get(params.workspaceId);
+    if (existing) {
+      if (existing.scope === 'workspace' || (!params.isAdmin && existing.actorUid === params.actorUid)) {
+        return existing.promise;
+      }
+      await existing.promise.catch(() => undefined);
+      return runCoordinatedHydration(params);
+    }
+    const scope: 'workspace' | 'member_and_shared' = params.isAdmin ? 'workspace' : 'member_and_shared';
+    const promise = engine
+      .ensureWorkspaceHydratedFromDrive({
+        workspaceId: params.workspaceId,
+        actorUid: params.actorUid,
+        actorRole: params.actorRole,
+        isMaster: params.isMaster,
+      })
+      .finally(() => {
+        if (inFlightHydrations.get(params.workspaceId)?.promise === promise) {
+          inFlightHydrations.delete(params.workspaceId);
+        }
+      });
+    inFlightHydrations.set(params.workspaceId, { scope, actorUid: params.actorUid, promise });
+    return promise;
+  };
 
   const resolveStaffVisibilityMode = async (
     workspaceId: string,
@@ -238,22 +275,36 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
     if (wsHead?.data?.staffVisibilityMode === 'assigned') return 'assigned';
     if (wsHead?.data?.staffVisibilityMode === 'all') return 'all';
     if (deps.getWorkspaceStaffVisibilityMode) {
-      return deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => 'all' as const);
+      try {
+        const resolved = await deps.getWorkspaceStaffVisibilityMode(workspaceId);
+        return resolved === 'all' ? 'all' : 'assigned';
+      } catch {
+        return 'assigned';
+      }
     }
-    return 'all';
+    return 'assigned';
   };
 
   const resolveStaffVisibilityModeDirect = async (
     syncHub: PostgresSyncHub,
     workspaceId: string
   ): Promise<'all' | 'assigned'> => {
-    const wsHead = await syncHub.getLatestWorkspaceSettingsRecord(workspaceId);
-    if (wsHead?.data?.staffVisibilityMode === 'assigned') return 'assigned';
-    if (wsHead?.data?.staffVisibilityMode === 'all') return 'all';
-    if (deps.getWorkspaceStaffVisibilityMode) {
-      return deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => 'all' as const);
+    try {
+      const wsHead = await syncHub.getLatestWorkspaceSettingsRecord(workspaceId);
+      if (wsHead?.data?.staffVisibilityMode === 'assigned') return 'assigned';
+      if (wsHead?.data?.staffVisibilityMode === 'all') return 'all';
+    } catch {
+      return 'assigned';
     }
-    return 'all';
+    if (deps.getWorkspaceStaffVisibilityMode) {
+      try {
+        const resolved = await deps.getWorkspaceStaffVisibilityMode(workspaceId);
+        return resolved === 'all' ? 'all' : 'assigned';
+      } catch {
+        return 'assigned';
+      }
+    }
+    return 'assigned';
   };
 
   const buildVisibleIdsByKindFromRecords = (
@@ -2067,6 +2118,10 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         companyMapping[k] = id;
       }
 
+      if (counts.imported > 0 || createdCompanies.length > 0) {
+        deps.stage2DriveSyncEngine?.nudgeWorkspaceSync?.(workspaceId);
+      }
+
       res.status(200).json({
         ok: counts.databaseFailure === 0 && counts.conflict === 0,
         importId,
@@ -2121,6 +2176,32 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
     const forceFullSnapshot = req.query.forceFullSnapshot === 'true';
 
     try {
+      let hydrationInfo: WorkspaceHydrationResult | null = null;
+      if (deps.stage2DriveSyncEngine) {
+        const callerIsAdmin = isCallerAdmin({
+          role: auth.teamCaller.role,
+          isMaster: auth.teamCaller.isMaster,
+        });
+        hydrationInfo = await runCoordinatedHydration({
+          workspaceId,
+          actorUid: auth.caller.uid,
+          actorRole: auth.teamCaller.role,
+          isMaster: Boolean(auth.teamCaller.isMaster),
+          isAdmin: callerIsAdmin,
+        });
+        if (hydrationInfo.wasCacheReleased && !hydrationInfo.hydrated) {
+          res.status(503).json({
+            code: hydrationInfo.errorCode ?? 'DRIVE_HYDRATION_FAILED',
+            hydrationStatus: hydrationInfo.hydrationStatus,
+            workspaceHydrationComplete: false,
+            error:
+              hydrationInfo.errorMessage ??
+              'Unable to automatically restore CRM data from Google Drive.',
+          });
+          return;
+        }
+      }
+
       const restoreReqId = globalSyncTimingRecorder.newRequestId();
       const dedupeKey = `${workspaceId}:${auth.caller.uid}:${auth.teamCaller.role}:${localVerifiedWatermark ?? ''}:${localLastSeqNo ?? ''}:${localManifestSha256 ?? ''}`;
       const runRestore = () =>
@@ -2189,6 +2270,12 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         ok: true,
         ...restoredObj,
         degraded: isDegraded,
+        ...(hydrationInfo && hydrationInfo.wasCacheReleased
+          ? {
+              hydrationStatus: hydrationInfo.hydrationStatus,
+              workspaceHydrationComplete: hydrationInfo.workspaceHydrationComplete,
+            }
+          : {}),
       });
     } catch (err) {
       handleSyncRouteError(res, err, 'Unable to restore workspace data.');
@@ -2345,6 +2432,11 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
           nextResolvedVisMode,
           existingRec ?? { ownerUid: resolved.record.ownerUid, data: resolved.record.data }
         );
+        try {
+          deps.stage2DriveSyncEngine?.nudgeWorkspaceSync?.(workspaceId);
+        } catch {
+          // Scheduling failure must never undo or fail an already committed conflict resolution
+        }
 
         res.json({
           ok: true,

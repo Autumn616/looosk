@@ -1538,6 +1538,19 @@ export function createPostgresSyncHub(
       return res.rows[0] ? mapRecordRow(res.rows[0]) : null;
     },
 
+    async listRecordsByModule(
+      workspaceId: string,
+      module: string
+    ): Promise<SyncRecordHead[]> {
+      const res = await executor.query<Record<string, unknown>>(
+        `SELECT * FROM sync_records
+         WHERE workspace_id = $1 AND module = $2 AND is_deleted = FALSE
+         ORDER BY last_seq_no ASC`,
+        [workspaceId, module]
+      );
+      return res.rows.map(mapRecordRow);
+    },
+
     async findCompaniesByNormalizedNames(
       workspaceId: string,
       normalizedNames: ReadonlyArray<string>

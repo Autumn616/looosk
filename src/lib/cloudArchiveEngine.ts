@@ -1441,7 +1441,7 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
             null
           );
         const incStaffVisibilityMode: 'all' | 'assigned' =
-          wsHead?.data?.staffVisibilityMode === 'assigned' ? 'assigned' : 'all';
+          wsHead?.data?.staffVisibilityMode === 'all' ? 'all' : 'assigned';
         const incSnapshotForLinks = applySyncRecordsOntoSnapshot({
           workspaceId: params.workspaceId,
           baselineSnapshot: null,
@@ -1590,7 +1590,7 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
         params.caller
       );
       const staffVisibilityMode: 'all' | 'assigned' =
-        merged.snapshot.workspace?.staffVisibilityMode === 'assigned' ? 'assigned' : 'all';
+        merged.snapshot.workspace?.staffVisibilityMode === 'all' ? 'all' : 'assigned';
       const visibleRecordIdsByKind = buildVisibleRecordIdsByKind(filteredSnapshot);
       const visibleOps = pendingOperations
         .map((op) =>
