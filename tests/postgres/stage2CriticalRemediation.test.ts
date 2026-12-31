@@ -323,6 +323,12 @@ describe('Stage 2 Critical Remediation Regressions (PGlite + Mock Drive)', () =>
       appProperties: { veyloWorkspaceId: workspaceId, veyloNodeKey: 'workspace_root' },
     });
     mockDrive.seedFolder({
+      id: `fld_admin_root_${workspaceId}`,
+      name: `Admin_${ADMIN_UID}`,
+      parentId: `fld_root_${workspaceId}`,
+      appProperties: { veyloWorkspaceId: workspaceId, veyloUserId: ADMIN_UID, veyloNodeKey: `member:${ADMIN_UID}` },
+    });
+    mockDrive.seedFolder({
       id: `fld_admin_crm_${workspaceId}`,
       name: 'CRM',
       parentId: `fld_admin_root_${workspaceId}`,
@@ -332,7 +338,9 @@ describe('Stage 2 Critical Remediation Regressions (PGlite + Mock Drive)', () =>
       workspaceId,
       connectedByUserId: ADMIN_UID,
       googleAccountId: 'admin@rem.test',
+      rootFolderId: `fld_root_${workspaceId}`,
       workspaceRootFolderId: `fld_root_${workspaceId}`,
+      membersFolderId: `fld_root_${workspaceId}`,
       connectionStatus: 'ready',
     });
     await repo.upsertMemberFolder({
@@ -347,6 +355,12 @@ describe('Stage 2 Critical Remediation Regressions (PGlite + Mock Drive)', () =>
       provisionStatus: 'completed',
     });
     if (includeStaff) {
+      mockDrive.seedFolder({
+        id: `fld_staff_root_${workspaceId}`,
+        name: `Staff_${STAFF_UID}`,
+        parentId: `fld_root_${workspaceId}`,
+        appProperties: { veyloWorkspaceId: workspaceId, veyloUserId: STAFF_UID, veyloNodeKey: `member:${STAFF_UID}` },
+      });
       mockDrive.seedFolder({
         id: `fld_staff_crm_${workspaceId}`,
         name: 'CRM',

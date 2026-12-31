@@ -11693,34 +11693,32 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             body: JSON.stringify({ force: true }),
           }
         );
-        if (syncResp.status === 503 && syncControllerRef.current) {
-          const fallback = await syncControllerRef.current.triggerArchiveNow();
-          if (!fallback.ok) {
-            throw new Error(fallback.message || 'Unable to synchronize workspace data to Google Drive.');
-          }
-        } else {
-          const syncData = (await syncResp.json().catch(() => ({}))) as {
-            ok?: boolean;
-            synced?: boolean;
-            errorCode?: string;
-            errorMessage?: string;
-            error?: string;
-            reconnectRequired?: boolean;
-            failedCollections?: Array<{ collection?: string; error?: string }>;
-          };
-          if (!syncResp.ok || syncData.ok === false || syncData.synced === false) {
-            const firstFailure = syncData.failedCollections?.[0]?.error;
-            const detail =
-              firstFailure ||
-              syncData.errorMessage ||
-              syncData.error ||
-              (syncData.reconnectRequired || syncData.errorCode === 'DRIVE_RECONNECT_REQUIRED'
-                ? 'Google Drive authorization expired. Please reconnect Google Drive.'
-                : syncData.errorCode === 'SYNC_IN_PROGRESS'
-                  ? 'Another Google Drive sync is already running. Please wait a moment.'
-                  : 'Google Drive sync could not be verified. Changes remain safely saved in PostgreSQL.');
-            throw new Error(detail);
-          }
+        if (syncResp.status === 503) {
+          throw new Error(
+            'Stage 2 Google Drive synchronization service is currently unavailable. Changes remain safely saved in PostgreSQL.'
+          );
+        }
+        const syncData = (await syncResp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          synced?: boolean;
+          errorCode?: string;
+          errorMessage?: string;
+          error?: string;
+          reconnectRequired?: boolean;
+          failedCollections?: Array<{ collection?: string; error?: string }>;
+        };
+        if (!syncResp.ok || syncData.ok === false || syncData.synced === false) {
+          const firstFailure = syncData.failedCollections?.[0]?.error;
+          const detail =
+            firstFailure ||
+            syncData.errorMessage ||
+            syncData.error ||
+            (syncData.reconnectRequired || syncData.errorCode === 'DRIVE_RECONNECT_REQUIRED'
+              ? 'Google Drive authorization expired. Please reconnect Google Drive.'
+              : syncData.errorCode === 'SYNC_IN_PROGRESS'
+                ? 'Another Google Drive sync is already running. Please wait a moment.'
+                : 'Google Drive sync could not be verified. Changes remain safely saved in PostgreSQL.');
+          throw new Error(detail);
         }
         byosSyncPausedRef.current = false;
         setByosSyncPaused(false);
@@ -15194,6 +15192,43 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       return null;
     }
 
+    // For Google Drive BYOS, NEVER upload legacy browser-side veylo-crm-data.json;
+    // flush and verify via the authoritative Stage 2 server sync endpoint.
+    if (activeStorageProvider === 'google-drive') {
+      if (!activeWorkspaceId) {
+        throw new Error('Workspace is required to verify Google Drive synchronization.');
+      }
+      const headers = await getAuthRequestHeaders({
+        'X-Workspace-Id': activeWorkspaceId,
+        'Content-Type': 'application/json',
+      });
+      const syncResp = await fetch(
+        `/api/workspaces/${encodeURIComponent(activeWorkspaceId)}/sync/drive-sync-now`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ force: true }),
+        }
+      );
+      const syncData = (await syncResp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        synced?: boolean;
+        errorCode?: string;
+        errorMessage?: string;
+        error?: string;
+        failedCollections?: Array<{ error?: string }>;
+      };
+      if (!syncResp.ok || syncData.ok === false || syncData.synced === false) {
+        const msg =
+          syncData.failedCollections?.[0]?.error ||
+          syncData.errorMessage ||
+          syncData.error ||
+          'Google Drive Stage 2 synchronization could not be verified before departure.';
+        throw new Error(msg);
+      }
+      return toDepartureSnapshot(localSnap);
+    }
+
     if (activeStorageProvider === 'local-folder') {
       await hydrateLocalFolderHandleConnection(workspaceKey);
     }
@@ -15219,6 +15254,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     buildSnapshotFromState,
     isDemoMode,
     activeStorageProvider,
+    activeWorkspaceId,
     workspaceKey,
     makePartitionedProvider,
   ]);

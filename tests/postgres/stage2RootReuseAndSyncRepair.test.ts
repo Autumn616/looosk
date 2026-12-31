@@ -463,8 +463,10 @@ describe('Stage 2 Root Folder Reuse & BYOS Sync Repair', () => {
     expect(first.connection.rootFolderId).toBe(ORIGINAL_ROOT_ID);
     expect(mockDrive.listByName('Veylo CRM')).toHaveLength(1);
     expect(mockDrive.listByName('Veylo')).toHaveLength(0);
-    const wsNode = mockDrive.nodes.get(first.connection.workspaceRootFolderId!)!;
-    expect(wsNode.parents).toEqual([ORIGINAL_ROOT_ID]);
+    expect(first.connection.workspaceRootFolderId).toBe(ORIGINAL_ROOT_ID);
+    expect(first.connection.membersFolderId).toBe(ORIGINAL_ROOT_ID);
+    const adminNode = mockDrive.nodes.get(first.adminFolder.memberRootFolderId!)!;
+    expect(adminNode.parents).toEqual([ORIGINAL_ROOT_ID]);
     // Existing customer file untouched inside original root
     const legacyFile = mockDrive.nodes.get(EXISTING_FILE_ID)!;
     expect(legacyFile.parents).toEqual([ORIGINAL_ROOT_ID]);
@@ -778,8 +780,10 @@ describe('Stage 2 Root Folder Reuse & BYOS Sync Repair', () => {
     expect(journalEntry.operationId).toBe('op_admin_contact_1');
 
     expect(prov.connection.rootFolderId).toBe(ORIGINAL_ROOT_ID);
-    const wsNode = mockDrive.nodes.get(prov.connection.workspaceRootFolderId!)!;
-    expect(wsNode.parents).toEqual([ORIGINAL_ROOT_ID]);
+    expect(prov.connection.workspaceRootFolderId).toBe(ORIGINAL_ROOT_ID);
+    expect(prov.connection.membersFolderId).toBe(ORIGINAL_ROOT_ID);
+    const adminNode = mockDrive.nodes.get(prov.adminFolder.memberRootFolderId!)!;
+    expect(adminNode.parents).toEqual([ORIGINAL_ROOT_ID]);
 
     const createsBeforeRerun = mockDrive.getCreateCalls();
     const rerunRes = await request(app)

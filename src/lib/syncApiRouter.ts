@@ -896,6 +896,7 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
           outcome: 'ok',
           errorCode: null,
         });
+        deps.stage2DriveSyncEngine?.nudgeWorkspaceSync?.(workspaceId);
       }
 
       res.setHeader('Server-Timing', formatServerTiming(sseMs));
@@ -1455,6 +1456,10 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
           totalServerMs: totalBatchMs,
         })
       );
+
+      if (acceptedCount > 0) {
+        deps.stage2DriveSyncEngine?.nudgeWorkspaceSync?.(workspaceId);
+      }
 
       const allConfirmed = conflictCount === 0 && rejectedCount === 0;
       res.status(200).json({
@@ -2472,17 +2477,28 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
     try {
       const forceFullSnapshot = Boolean((req.body as { forceFullSnapshot?: unknown } | undefined)?.forceFullSnapshot);
       const requestedMode = (req.body as { mode?: unknown } | undefined)?.mode;
+      const isPgStage2 = await ready.syncHub.isStage2Workspace(workspaceId);
+      if (isPgStage2 && !deps.stage2DriveSyncEngine) {
+        res.status(503).json({
+          ok: false,
+          code: deps.postgresConfigError ? 'POSTGRES_CONFIG_ERROR' : 'STAGE2_SYNC_UNAVAILABLE',
+          error:
+            'This workspace uses Stage 2 Google Drive BYOS sync, but the Stage 2 sync engine is currently unavailable. Refusing to fall back to Stage 1 archival.',
+        });
+        return;
+      }
       if (deps.stage2DriveSyncEngine) {
-        const s2Status = await deps.stage2DriveSyncEngine
-          .getDriveSyncStatus(workspaceId)
-          .catch(() => null);
-        const isStage2Active = Boolean(
-          s2Status &&
-            (s2Status.driveConnectionStatus === 'ready' ||
-              s2Status.driveConnectionStatus === 'connected' ||
-              s2Status.driveConnectionStatus === 'provisioning' ||
-              s2Status.driveConnectionStatus === 'needs_reconnect')
-        );
+        const s2Status = await deps.stage2DriveSyncEngine.getDriveSyncStatus(workspaceId);
+        const isStage2Active =
+          isPgStage2 ||
+          Boolean(
+            s2Status &&
+              (s2Status.driveConnectionStatus === 'ready' ||
+                s2Status.driveConnectionStatus === 'connected' ||
+                s2Status.driveConnectionStatus === 'provisioning' ||
+                s2Status.driveConnectionStatus === 'needs_reconnect' ||
+                s2Status.driveConnectionStatus === 'provisioning_failed')
+          );
         if (isStage2Active && requestedMode === 'stage1') {
           res.status(409).json({
             ok: false,
@@ -2504,7 +2520,10 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
           if (
             s2Result.errorCode === 'DRIVE_CONNECTION_NOT_READY' ||
             s2Result.errorCode === 'SYNC_IN_PROGRESS' ||
-            s2Result.errorCode === 'MEMBER_FOLDER_NOT_PROVISIONED'
+            s2Result.errorCode === 'MEMBER_FOLDER_NOT_PROVISIONED' ||
+            s2Result.errorCode === 'DRIVE_IDENTITY_MISMATCH' ||
+            s2Result.errorCode === 'DRIVE_IDENTITY_ROOT_MISSING' ||
+            s2Result.errorCode === 'DRIVE_FOLDER_REPAIR_REQUIRED'
           ) {
             res.status(409).json({ ok: false, stage: 2, archived: false, ...s2Result });
             return;
@@ -2620,7 +2639,10 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       if (
         result.errorCode === 'DRIVE_CONNECTION_NOT_READY' ||
         result.errorCode === 'SYNC_IN_PROGRESS' ||
-        result.errorCode === 'MEMBER_FOLDER_NOT_PROVISIONED'
+        result.errorCode === 'MEMBER_FOLDER_NOT_PROVISIONED' ||
+        result.errorCode === 'DRIVE_IDENTITY_MISMATCH' ||
+        result.errorCode === 'DRIVE_IDENTITY_ROOT_MISSING' ||
+        result.errorCode === 'DRIVE_FOLDER_REPAIR_REQUIRED'
       ) {
         res.status(409).json({ ok: false, ...result });
         return;

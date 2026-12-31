@@ -1613,11 +1613,11 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
     async saveTeamHubBundle(workspaceId, bundle, teamSettings) {
       const stage2Repo = options.getStage2DriveRepository?.();
       if (stage2Repo) {
-        try {
-          const stage2Conn = await stage2Repo.getConnection(workspaceId);
+        const stage2Conn = await stage2Repo.getConnection(workspaceId);
+        if (stage2Conn) {
           if (
-            stage2Conn?.connectionStatus === 'ready' ||
-            stage2Conn?.connectionStatus === 'connected'
+            stage2Conn.connectionStatus === 'ready' ||
+            stage2Conn.connectionStatus === 'connected'
           ) {
             return {
               saved: true,
@@ -1625,8 +1625,19 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
               provider: 'google-drive',
             };
           }
-        } catch {
-          // Fall through to standard save if Stage 2 check throws
+          if (
+            stage2Conn.connectionStatus === 'provisioning' ||
+            stage2Conn.connectionStatus === 'needs_reconnect' ||
+            stage2Conn.connectionStatus === 'provisioning_failed' ||
+            Boolean(stage2Conn.rootFolderId) ||
+            Boolean(stage2Conn.workspaceRootFolderId)
+          ) {
+            return {
+              saved: false,
+              mode: 'byos_disconnected',
+              provider: 'google-drive',
+            };
+          }
         }
       }
       return withWorkspaceLock(workspaceId, async () => {

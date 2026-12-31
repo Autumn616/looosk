@@ -883,6 +883,39 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
       const meta = await driveGetMeta(params.accessToken, targetId);
       if (!meta || meta.trashed) {
         targetId = null;
+      } else {
+        if (
+          Array.isArray(meta.parents) &&
+          meta.parents.length > 0 &&
+          !meta.parents.includes(params.parentId)
+        ) {
+          throw new DriveFolderRepairError(
+            'DRIVE_FOLDER_REPAIR_REQUIRED',
+            `Canonical Drive file "${params.filename}" (${targetId}) is no longer located inside its expected parent folder (${params.parentId}). Refusing to overwrite a misplaced file.`
+          );
+        }
+        const expectedWs = params.appProps.veyloWorkspaceId;
+        if (
+          expectedWs &&
+          meta.appProperties?.veyloWorkspaceId &&
+          meta.appProperties.veyloWorkspaceId !== expectedWs
+        ) {
+          throw new DriveFolderRepairError(
+            'DRIVE_FOLDER_REPAIR_REQUIRED',
+            `Canonical Drive file "${params.filename}" (${targetId}) belongs to a different workspace (${meta.appProperties.veyloWorkspaceId}).`
+          );
+        }
+        const expectedOwner = params.appProps.veyloOwnerUid;
+        if (
+          expectedOwner &&
+          meta.appProperties?.veyloOwnerUid &&
+          meta.appProperties.veyloOwnerUid !== expectedOwner
+        ) {
+          throw new DriveFolderRepairError(
+            'DRIVE_FOLDER_REPAIR_REQUIRED',
+            `Canonical Drive file "${params.filename}" (${targetId}) belongs to a different owner (${meta.appProperties.veyloOwnerUid}).`
+          );
+        }
       }
     }
     if (!targetId) {
@@ -1307,11 +1340,13 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
 
         if (options.identityRegistry) {
           try {
+            const sharedFolders = await options.repository.getSharedFolders(workspaceId);
             await options.identityRegistry.assertPostgresMatchesFirestore({
               workspaceId,
               pgRootFolderId: conn.rootFolderId,
               pgWorkspaceFolderId: conn.workspaceRootFolderId,
               pgMembersFolderId: conn.membersFolderId,
+              pgSharedFolderId: sharedFolders?.sharedRootFolderId ?? null,
             });
           } catch (idErr) {
             const msg = idErr instanceof Error ? idErr.message : String(idErr);
@@ -1725,6 +1760,58 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
           }
 
           try {
+            // 0. Verify canonical member folder identity against Firestore and Drive parent hierarchy before any upload.
+            if (options.identityRegistry) {
+              await options.identityRegistry.assertPostgresMatchesFirestore({
+                workspaceId,
+                firebaseUid: group.ownerUid,
+                pgUserDriveFolderId: member.memberRootFolderId,
+              });
+            }
+            const memberRootId = member.memberRootFolderId;
+            if (!memberRootId) {
+              throw new DriveFolderRepairError(
+                'DRIVE_FOLDER_REPAIR_REQUIRED',
+                `Canonical member folder ID is missing for ${group.ownerUid}.`
+              );
+            }
+            const memberRootMeta = await driveGetMeta(accessToken, memberRootId);
+            if (!memberRootMeta || memberRootMeta.trashed || memberRootMeta.mimeType !== DRIVE_FOLDER_MIME) {
+              throw new DriveFolderRepairError(
+                'DRIVE_FOLDER_REPAIR_REQUIRED',
+                `Canonical member folder (${memberRootId}) for ${group.ownerUid} is missing, trashed, or not a folder.`
+              );
+            }
+            const expectedMemberParent = conn.membersFolderId || conn.rootFolderId;
+            if (
+              expectedMemberParent &&
+              Array.isArray(memberRootMeta.parents) &&
+              memberRootMeta.parents.length > 0 &&
+              !memberRootMeta.parents.includes(expectedMemberParent)
+            ) {
+              throw new DriveFolderRepairError(
+                'DRIVE_FOLDER_REPAIR_REQUIRED',
+                `Canonical member folder (${memberRootId}) is not a direct child of its expected parent (${expectedMemberParent}).`
+              );
+            }
+            const crmMeta = await driveGetMeta(accessToken, member.crmFolderId!);
+            if (!crmMeta || crmMeta.trashed || crmMeta.mimeType !== DRIVE_FOLDER_MIME) {
+              throw new DriveFolderRepairError(
+                'DRIVE_FOLDER_REPAIR_REQUIRED',
+                `Canonical CRM folder (${member.crmFolderId}) for ${group.ownerUid} is missing, trashed, or not a folder.`
+              );
+            }
+            if (
+              Array.isArray(crmMeta.parents) &&
+              crmMeta.parents.length > 0 &&
+              !crmMeta.parents.includes(memberRootId)
+            ) {
+              throw new DriveFolderRepairError(
+                'DRIVE_FOLDER_REPAIR_REQUIRED',
+                `Canonical CRM folder (${member.crmFolderId}) is not a child of member folder (${memberRootId}).`
+              );
+            }
+
             // 1. Resolve lazy canonical collection folder hierarchy inside member's CRM/
             let collectionParentId = member.crmFolderId!;
             if (spec.isOtherCollection) {
@@ -3611,6 +3698,16 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
         clearInterval(pollerTimer);
         pollerTimer = null;
       }
+    },
+
+    nudgeWorkspaceSync(workspaceId: string): void {
+      if (!pollerTimer) return;
+      const targetId = String(workspaceId || '').trim();
+      if (!targetId) return;
+      const timer = setTimeout(() => {
+        void this.syncWorkspaceNow({ workspaceId: targetId }).catch(() => undefined);
+      }, 0);
+      timer.unref?.();
     },
   };
 }

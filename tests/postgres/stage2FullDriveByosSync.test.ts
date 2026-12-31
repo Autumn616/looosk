@@ -371,6 +371,18 @@ describe('Stage 2 Complete Google Drive BYOS Sync (PGlite + Mock Drive + Express
       appProperties: { veyloWorkspaceId: WS_A, veyloNodeKey: 'workspace_root' },
     });
     mockDrive.seedFolder({
+      id: 'fld_admin_root',
+      name: `Admin_${ADMIN_UID}`,
+      parentId: 'fld_ws_root_alpha',
+      appProperties: { veyloWorkspaceId: WS_A, veyloUserId: ADMIN_UID, veyloNodeKey: `member:${ADMIN_UID}:root` },
+    });
+    mockDrive.seedFolder({
+      id: 'fld_staff_root',
+      name: `Staff_${STAFF_UID}`,
+      parentId: 'fld_ws_root_alpha',
+      appProperties: { veyloWorkspaceId: WS_A, veyloUserId: STAFF_UID, veyloNodeKey: `member:${STAFF_UID}:root` },
+    });
+    mockDrive.seedFolder({
       id: 'fld_admin_crm',
       name: 'CRM',
       parentId: 'fld_admin_root',
@@ -387,7 +399,9 @@ describe('Stage 2 Complete Google Drive BYOS Sync (PGlite + Mock Drive + Express
       workspaceId: WS_A,
       connectedByUserId: ADMIN_UID,
       googleAccountId: 'admin@alpha.test',
+      rootFolderId: 'fld_ws_root_alpha',
       workspaceRootFolderId: 'fld_ws_root_alpha',
+      membersFolderId: 'fld_ws_root_alpha',
       connectionStatus: 'ready',
     });
     await repo.upsertMemberFolder({

@@ -1661,6 +1661,8 @@ export function createPostgresSyncHub(
                AND (
                  c.connection_status IN ('ready', 'connected', 'provisioning', 'needs_reconnect', 'provisioning_failed')
                  OR c.workspace_root_folder_id IS NOT NULL
+                 OR c.root_folder_id IS NOT NULL
+                 OR c.members_folder_id IS NOT NULL
                )
            )
            OR EXISTS (
@@ -2015,6 +2017,8 @@ export function createPostgresSyncHub(
              AND (
                c.connection_status IN ('ready', 'connected', 'provisioning', 'needs_reconnect', 'provisioning_failed')
                OR c.workspace_root_folder_id IS NOT NULL
+               OR c.root_folder_id IS NOT NULL
+               OR c.members_folder_id IS NOT NULL
              )
          )
          AND NOT EXISTS (

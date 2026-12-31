@@ -249,18 +249,16 @@ describe('Stage 2 — Workspace-Rooted Google Drive Folder Architecture (Postgre
     expect(first.adminFolder.exportsFolderId).toBeTruthy();
     expect(first.adminFolder.documentsFolderId).toBeTruthy();
 
-    // Verify exact Drive parent chain
-    const wsNode = drive.nodes.get(first.connection.workspaceRootFolderId!)!;
-    const membersNode = drive.nodes.get(first.connection.membersFolderId!)!;
+    // Verify exact flat direct-child Drive parent chain (no Workspace_* or Members intermediates)
     const sharedNode = drive.nodes.get(first.sharedFolders.sharedRootFolderId!)!;
     const adminNode = drive.nodes.get(first.adminFolder.memberRootFolderId!)!;
-    expect(wsNode.parents).toEqual([first.connection.rootFolderId]);
-    expect(membersNode.parents).toEqual([first.connection.workspaceRootFolderId]);
-    expect(sharedNode.parents).toEqual([first.connection.workspaceRootFolderId]);
-    expect(adminNode.parents).toEqual([first.connection.membersFolderId]);
+    expect(first.connection.workspaceRootFolderId).toBe(first.connection.rootFolderId);
+    expect(first.connection.membersFolderId).toBe(first.connection.rootFolderId);
+    expect(sharedNode.parents).toEqual([first.connection.rootFolderId]);
+    expect(adminNode.parents).toEqual([first.connection.rootFolderId]);
 
     const createsAfterFirst = drive.getCreateCalls();
-    expect(createsAfterFirst).toBe(12); // Veylo + Workspace + Members + Shared + 2 shared subs + Admin + 5 member subs
+    expect(createsAfterFirst).toBe(10); // Veylo + Shared + 2 shared subs + Admin + 5 member subs
 
     // Second run must be 100% idempotent — ZERO new Drive folders
     const second = await provisioner.provisionWorkspaceRootAndAdmin({

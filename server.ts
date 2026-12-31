@@ -7698,9 +7698,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           .getRecord(pending.workspaceId)
           .catch(() => null);
         const shouldRunLegacyRoot =
-          Boolean(options.provisionAdminDriveRoot) ||
-          !stage2Provisioner ||
-          Boolean(existingLegacyRecord?.rootFolderId);
+          Boolean(options.provisionAdminDriveRoot) || !stage2Provisioner;
 
         if (shouldRunLegacyRoot) {
           const provisionAdmin =

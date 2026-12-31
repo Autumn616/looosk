@@ -458,6 +458,8 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
     allowLegacyMissingAppProps?: boolean;
     /** Fail closed if one or more unmapped folders with the exact same name already exist (never create a duplicate root). */
     failIfUnmappedNameExists?: boolean;
+    /** Controlled direct-child discovery when canonical Firestore mapping is missing: reuse single match, fail closed on >1. */
+    discoverDirectChildByName?: boolean;
   }): Promise<{ id: string; recovered: boolean; created: boolean }> => {
     // 1. Always prefer canonical Google Drive file ID stored in PostgreSQL (or verified legacy registry).
     if (params.storedFolderId) {
@@ -503,8 +505,11 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
         for (const [k, expectedVal] of expectedPropEntries) {
           const actualVal = actualProps[k];
           if (actualVal === undefined && params.allowLegacyMissingAppProps) {
-            // Allow legacy root missing new Stage 2 tag keys, as long as no conflicting workspace/scope tag exists.
-            if (actualProps.veyloWorkspaceId || (k === 'veyloScope' && actualProps.veyloScope && actualProps.veyloScope !== expectedVal)) {
+            // Allow legacy folders missing new Stage 2 tag keys, as long as no conflicting workspace/scope tag exists.
+            const hasConflictingWs = params.appProps.veyloWorkspaceId
+              ? Boolean(actualProps.veyloWorkspaceId && actualProps.veyloWorkspaceId !== params.appProps.veyloWorkspaceId)
+              : Boolean(actualProps.veyloWorkspaceId);
+            if (hasConflictingWs || (k === 'veyloScope' && actualProps.veyloScope && actualProps.veyloScope !== expectedVal)) {
               throw new DriveFolderRepairError(
                 'DRIVE_FOLDER_REPAIR_REQUIRED',
                 `Stored canonical folder for ${params.nodeLabel} carries conflicting ownership metadata.`,
@@ -521,7 +526,7 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
             );
           }
         }
-        if (params.allowLegacyMissingAppProps && actualProps.veyloWorkspaceId) {
+        if (params.allowLegacyMissingAppProps && !params.appProps.veyloWorkspaceId && actualProps.veyloWorkspaceId) {
           throw new DriveFolderRepairError(
             'DRIVE_FOLDER_REPAIR_REQUIRED',
             `Stored legacy root folder for ${params.nodeLabel} is unexpectedly scoped to a specific workspace.`,
@@ -542,7 +547,44 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
       return { id: recovered.id, recovered: true, created: false };
     }
 
-    // 3. Before creating a global root, fail closed if any unmapped folder(s) with the canonical name already exist.
+    // 3. Controlled direct-child discovery when canonical Firestore mapping is missing (individual member folders).
+    //    Exactly 1 valid match -> reuse its real Drive ID & persist in Firestore.
+    //    >1 matches -> fail closed and report all matching Drive IDs (never pick the first or create a duplicate).
+    if (params.discoverDirectChildByName && params.expectedParentId) {
+      const candidates = await listFoldersByExactName({
+        accessToken: params.accessToken,
+        name: params.displayName,
+        parentId: params.expectedParentId,
+      });
+      if (candidates.length > 1) {
+        throw new DriveFolderRepairError(
+          'DUPLICATE_DRIVE_FOLDERS_DETECTED',
+          `Multiple existing "${params.displayName}" folders were found directly inside the shared root. Refusing to guess or create another duplicate.`,
+          { duplicateFolderIds: candidates.map((c) => c.id) }
+        );
+      }
+      if (candidates.length === 1) {
+        const match = candidates[0];
+        const actualProps = match.appProperties;
+        if (actualProps?.veyloWorkspaceId && params.appProps.veyloWorkspaceId && actualProps.veyloWorkspaceId !== params.appProps.veyloWorkspaceId) {
+          throw new DriveFolderRepairError(
+            'DRIVE_FOLDER_REPAIR_REQUIRED',
+            `Existing "${params.displayName}" folder (${match.id}) belongs to a different workspace (${actualProps.veyloWorkspaceId}).`,
+            { folderId: match.id }
+          );
+        }
+        if (actualProps?.veyloUserId && params.appProps.veyloUserId && actualProps.veyloUserId !== params.appProps.veyloUserId) {
+          throw new DriveFolderRepairError(
+            'DRIVE_FOLDER_REPAIR_REQUIRED',
+            `Existing "${params.displayName}" folder (${match.id}) belongs to a different user (${actualProps.veyloUserId}).`,
+            { folderId: match.id }
+          );
+        }
+        return { id: match.id, recovered: true, created: false };
+      }
+    }
+
+    // 4. Before creating a global root, fail closed if any unmapped folder(s) with the canonical name already exist.
     //    Never guess by name or creation order, and never silently create a duplicate root folder.
     if (params.failIfUnmappedNameExists) {
       const candidates = await listFoldersByExactName({
@@ -600,10 +642,20 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
     const prefix = effectiveRole === 'company_admin' ? 'Admin' : 'Staff';
     const folderLabel = `${prefix}_${safeIdSegment(params.userId)}`;
 
+    let fsUserDriveFolderId: string | null = null;
+    if (options.identityRegistry) {
+      const checkedUser = await options.identityRegistry.assertPostgresMatchesFirestore({
+        workspaceId: params.workspaceId,
+        firebaseUid: params.userId,
+        pgUserDriveFolderId: existingMember?.memberRootFolderId ?? null,
+      });
+      fsUserDriveFolderId = checkedUser.user?.driveFolderId ?? null;
+    }
+
     await params.onCheckpoint?.('resolve_member_folder');
     const memberRoot = await ensureCanonicalFolder({
       accessToken: params.accessToken,
-      storedFolderId: existingMember?.memberRootFolderId,
+      storedFolderId: existingMember?.memberRootFolderId ?? fsUserDriveFolderId,
       displayName: folderLabel,
       expectedParentId: params.membersFolderId,
       appProps: {
@@ -612,6 +664,8 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
         veyloNodeKey: `member:${params.userId}`,
       },
       nodeLabel: `member (${params.userId})`,
+      allowLegacyMissingAppProps: Boolean(fsUserDriveFolderId),
+      discoverDirectChildByName: true,
     });
 
     await params.onCheckpoint?.('resolve_member_subfolders');
@@ -683,7 +737,27 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
         firebaseUid: params.userId,
         workspaceId: params.workspaceId,
         driveFolderId: saved.memberRootFolderId,
+        role: effectiveRole === 'company_admin' ? 'admin' : 'staff',
       });
+      const verifiedUser = await options.identityRegistry.getUserIdentity(params.userId);
+      if (
+        !verifiedUser ||
+        verifiedUser.workspaceId !== params.workspaceId ||
+        verifiedUser.driveFolderId !== saved.memberRootFolderId
+      ) {
+        throw new DriveIdentityError(
+          409,
+          'DRIVE_IDENTITY_MISMATCH',
+          'Firestore user driveFolderId read-back verification failed after provisioning.',
+          {
+            firebaseUid: params.userId,
+            expectedWorkspaceId: params.workspaceId,
+            expectedDriveFolderId: saved.memberRootFolderId,
+            actualWorkspaceId: verifiedUser?.workspaceId ?? null,
+            actualDriveFolderId: verifiedUser?.driveFolderId ?? null,
+          }
+        );
+      }
     }
 
     return saved;
@@ -763,34 +837,60 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
               veyloNodeKey: 'veylo_root',
             },
             nodeLabel: `${WORKSPACE_ROOT_PARENT_NAME} root`,
-            allowLegacyMissingAppProps: adoptingLegacyRoot || Boolean(existingConn?.rootFolderId),
+            allowLegacyMissingAppProps:
+              adoptingLegacyRoot ||
+              Boolean(existingConn?.rootFolderId) ||
+              Boolean(fsWorkspace?.rootFolderId),
             failIfUnmappedNameExists: true,
           });
 
-          const wsRoot = await ensureCanonicalFolder({
-            accessToken: params.accessToken,
-            storedFolderId: existingConn?.workspaceRootFolderId,
-            displayName: `Workspace_${safeIdSegment(params.workspaceId)}`,
-            expectedParentId: veyloRoot.id,
-            appProps: {
-              veyloWorkspaceId: params.workspaceId,
-              veyloNodeKey: `workspace:${params.workspaceId}`,
-            },
-            nodeLabel: `Workspace_${params.workspaceId}`,
-          });
+          // Final Shared Workspace flat hierarchy:
+          //   Original Veylo CRM root/
+          //     Admin_<uid>/
+          //     Staff_<uid>/
+          //     WorkspaceShared/
+          // DO NOT CREATE Workspace_{workspaceId}/, Members/, or Users/ intermediate folders.
+          const boundNestedWsId =
+            existingConn?.workspaceRootFolderId && existingConn.workspaceRootFolderId !== veyloRoot.id
+              ? existingConn.workspaceRootFolderId
+              : fsWorkspace?.workspaceFolderId && fsWorkspace.workspaceFolderId !== veyloRoot.id
+                ? fsWorkspace.workspaceFolderId
+                : null;
+          const boundNestedMembersId =
+            existingConn?.membersFolderId && existingConn.membersFolderId !== veyloRoot.id
+              ? existingConn.membersFolderId
+              : fsWorkspace?.membersFolderId && fsWorkspace.membersFolderId !== veyloRoot.id
+                ? fsWorkspace.membersFolderId
+                : null;
+
+          const wsRoot = boundNestedWsId
+            ? await ensureCanonicalFolder({
+                accessToken: params.accessToken,
+                storedFolderId: boundNestedWsId,
+                displayName: `Workspace_${safeIdSegment(params.workspaceId)}`,
+                expectedParentId: veyloRoot.id,
+                appProps: {
+                  veyloWorkspaceId: params.workspaceId,
+                  veyloNodeKey: `workspace:${params.workspaceId}`,
+                },
+                nodeLabel: `Workspace_${params.workspaceId}`,
+              })
+            : { id: veyloRoot.id, recovered: false, created: false };
 
           await params.onCheckpoint?.('resolve_members_container');
-          const membersContainer = await ensureCanonicalFolder({
-            accessToken: params.accessToken,
-            storedFolderId: existingConn?.membersFolderId,
-            displayName: MEMBERS_CONTAINER_NAME,
-            expectedParentId: wsRoot.id,
-            appProps: {
-              veyloWorkspaceId: params.workspaceId,
-              veyloNodeKey: `workspace:${params.workspaceId}:members`,
-            },
-            nodeLabel: `Workspace_${params.workspaceId}/Members`,
-          });
+          const membersContainer = boundNestedMembersId
+            ? await ensureCanonicalFolder({
+                accessToken: params.accessToken,
+                storedFolderId: boundNestedMembersId,
+                displayName: MEMBERS_CONTAINER_NAME,
+                expectedParentId: wsRoot.id,
+                appProps: {
+                  veyloWorkspaceId: params.workspaceId,
+                  veyloNodeKey: `workspace:${params.workspaceId}:members`,
+                },
+                nodeLabel: `Workspace_${params.workspaceId}/Members`,
+              })
+            : { id: veyloRoot.id, recovered: false, created: false };
 
           // Persist workspace-level container IDs early (still 'provisioning' — NOT 'ready' yet)
           // so partial retries always reuse canonical IDs.
@@ -813,14 +913,14 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
           await params.onCheckpoint?.('resolve_shared_folders');
           const sharedRoot = await ensureCanonicalFolder({
             accessToken: params.accessToken,
-            storedFolderId: existingShared?.sharedRootFolderId,
+            storedFolderId: existingShared?.sharedRootFolderId ?? fsWorkspace?.sharedFolderId ?? null,
             displayName: WORKSPACE_SHARED_CONTAINER_NAME,
             expectedParentId: wsRoot.id,
             appProps: {
               veyloWorkspaceId: params.workspaceId,
               veyloNodeKey: `workspace:${params.workspaceId}:shared`,
             },
-            nodeLabel: `Workspace_${params.workspaceId}/WorkspaceShared`,
+            nodeLabel: `${WORKSPACE_ROOT_PARENT_NAME}/${WORKSPACE_SHARED_CONTAINER_NAME}`,
           });
 
           const sharedSubIds: Record<'shared_files' | 'shared_documents', string> = {
@@ -865,7 +965,21 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
             onCheckpoint: params.onCheckpoint,
           });
 
-          // Mark connection ready ONLY after root, workspace root, Members, WorkspaceShared, and Admin folder are all verified & persisted.
+          // Record authoritative Firestore identity BEFORE marking PostgreSQL ready so a
+          // Firestore conflict or outage leaves PostgreSQL in provisioning_failed instead of ready.
+          if (options.identityRegistry) {
+            await options.identityRegistry.recordWorkspaceDriveIdentity({
+              workspaceId: params.workspaceId,
+              rootFolderId: veyloRoot.id,
+              workspaceFolderId: wsRoot.id,
+              membersFolderId: membersContainer.id,
+              sharedFolderId: sharedRoot.id,
+              driveConnectionStatus: 'ready',
+              driveAccountEmail: params.googleAccountId ?? existingConn?.googleAccountId ?? null,
+            });
+          }
+
+          // Mark connection ready ONLY after root, workspace root, Members, WorkspaceShared, Admin folder, and Firestore identity are all verified & persisted.
           const finalConn = await repository.upsertConnection({
             workspaceId: params.workspaceId,
             googleAccountId: params.googleAccountId ?? existingConn?.googleAccountId ?? null,
@@ -882,18 +996,6 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
             connectedAt: existingConn?.connectedAt ?? new Date(),
             verifiedAt: new Date(),
           });
-
-          if (options.identityRegistry) {
-            await options.identityRegistry.recordWorkspaceDriveIdentity({
-              workspaceId: params.workspaceId,
-              rootFolderId: veyloRoot.id,
-              workspaceFolderId: wsRoot.id,
-              membersFolderId: membersContainer.id,
-              sharedFolderId: sharedRoot.id,
-              driveConnectionStatus: 'ready',
-              driveAccountEmail: params.googleAccountId ?? existingConn?.googleAccountId ?? null,
-            });
-          }
 
           await params.onCheckpoint?.('completed');
           return {
@@ -953,11 +1055,11 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
         }
 
         const conn = await repository.getConnection(params.workspaceId);
+        const memberParentId = conn?.membersFolderId || conn?.rootFolderId || null;
         const isReady =
           conn &&
           (conn.connectionStatus === 'ready' || conn.connectionStatus === 'connected') &&
-          Boolean(conn.membersFolderId) &&
-          Boolean(conn.workspaceRootFolderId);
+          Boolean(memberParentId);
 
         if (!isReady || !params.accessToken) {
           const pending = await repository.recordPendingMemberFolder({
@@ -969,14 +1071,23 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
           return {
             status: 'pending_drive_connection',
             memberFolder: pending,
-            workspaceRootFolderId: conn?.workspaceRootFolderId ?? null,
+            workspaceRootFolderId: conn?.rootFolderId ?? conn?.workspaceRootFolderId ?? null,
           };
+        }
+
+        if (options.identityRegistry) {
+          await options.identityRegistry.assertPostgresMatchesFirestore({
+            workspaceId: params.workspaceId,
+            pgRootFolderId: conn.rootFolderId,
+            pgWorkspaceFolderId: conn.workspaceRootFolderId,
+            pgMembersFolderId: conn.membersFolderId,
+          });
         }
 
         try {
           const memberFolder = await provisionMemberTreeUnlocked({
             workspaceId: params.workspaceId,
-            membersFolderId: conn.membersFolderId!,
+            membersFolderId: memberParentId!,
             userId: params.userId,
             role: params.role ?? 'company_staff',
             membershipId: params.membershipId,
@@ -987,7 +1098,7 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
           return {
             status: 'completed',
             memberFolder,
-            workspaceRootFolderId: conn.workspaceRootFolderId,
+            workspaceRootFolderId: conn.rootFolderId ?? conn.workspaceRootFolderId,
           };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -1013,7 +1124,8 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
     }): Promise<ProvisionPendingMembersResult> {
       return withWorkspaceLock(params.workspaceId, async () => {
         const conn = await repository.getConnection(params.workspaceId);
-        if (!conn?.membersFolderId || (conn.connectionStatus !== 'ready' && conn.connectionStatus !== 'connected')) {
+        const memberParentId = conn?.membersFolderId || conn?.rootFolderId || null;
+        if (!memberParentId || !conn || (conn.connectionStatus !== 'ready' && conn.connectionStatus !== 'connected')) {
           return { succeeded: [], failed: [] };
         }
         const pendingRows = await repository.listPendingMemberFolders(params.workspaceId);
@@ -1024,7 +1136,7 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
           try {
             const provisioned = await provisionMemberTreeUnlocked({
               workspaceId: params.workspaceId,
-              membersFolderId: conn.membersFolderId,
+              membersFolderId: memberParentId,
               userId: row.userId,
               role: row.memberRole,
               membershipId: row.membershipId,
@@ -1627,9 +1739,14 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
       };
 
       await checkNode('root', conn.rootFolderId, null);
-      await checkNode('workspace_root', conn.workspaceRootFolderId, conn.rootFolderId);
-      await checkNode('members', conn.membersFolderId, conn.workspaceRootFolderId);
-      await checkNode('shared', snapshot.sharedFolders?.sharedRootFolderId, conn.workspaceRootFolderId);
+      if (conn.workspaceRootFolderId && conn.workspaceRootFolderId !== conn.rootFolderId) {
+        await checkNode('workspace_root', conn.workspaceRootFolderId, conn.rootFolderId);
+      }
+      if (conn.membersFolderId && conn.membersFolderId !== conn.rootFolderId) {
+        await checkNode('members', conn.membersFolderId, conn.workspaceRootFolderId);
+      }
+      const sharedExpectedParent = conn.workspaceRootFolderId || conn.rootFolderId;
+      await checkNode('shared', snapshot.sharedFolders?.sharedRootFolderId, sharedExpectedParent);
       await checkNode(
         'shared',
         snapshot.sharedFolders?.sharedFilesFolderId,
@@ -1641,9 +1758,10 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
         snapshot.sharedFolders?.sharedRootFolderId
       );
 
+      const expectedMemberParent = conn.membersFolderId || conn.rootFolderId;
       for (const member of snapshot.memberFolders) {
         if (member.provisionStatus !== 'completed') continue;
-        await checkNode('member', member.memberRootFolderId, conn.membersFolderId, member.userId);
+        await checkNode('member', member.memberRootFolderId, expectedMemberParent, member.userId);
         for (const spec of MEMBER_SUBFOLDER_SPECS) {
           await checkNode(
             'member',

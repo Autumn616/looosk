@@ -446,8 +446,8 @@ describe('Stage 2 Google Drive BYOS remediation (PGlite-backed)', () => {
     expect(retryRes.body.connection.connectionStatus).toBe('ready');
     expect(retryRes.body.adminFolder.crmFolderId).toBeTruthy();
     expect(mockDrive.createdFolderNames).toContain('Veylo CRM');
-    expect(mockDrive.createdFolderNames).toContain('Workspace_ws_s2_owner');
-    expect(mockDrive.createdFolderNames).toContain('Members');
+    expect(mockDrive.createdFolderNames).not.toContain('Workspace_ws_s2_owner');
+    expect(mockDrive.createdFolderNames).not.toContain('Members');
     expect(mockDrive.createdFolderNames).toContain('WorkspaceShared');
     expect(mockDrive.createdFolderNames).toContain('Admin_ws_s2_owner');
     expect(mockDrive.createdFolderNames).not.toContain('Veylo');

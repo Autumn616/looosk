@@ -701,7 +701,8 @@ describe('Stage 2 Remediation — Security, OAuth, Folder Integrity & Lifecycle'
         accessToken: 'tok_test',
       });
       const wsId = root.connection.workspaceRootFolderId!;
-      const wsNode = drive.nodes.get(wsId)!;
+      const sharedId = root.sharedFolders.sharedRootFolderId!;
+      const wsNode = drive.nodes.get(sharedId)!;
       const origParents = [...(wsNode.parents || [])];
       const origProps = { ...(wsNode.appProperties || {}) };
 
@@ -1194,7 +1195,7 @@ describe('Stage 2 Remediation — Security, OAuth, Folder Integrity & Lifecycle'
       expect(lockBackend.maxConcurrent).toBe(1);
       expect(resA.connection.workspaceRootFolderId).toBe(resB.connection.workspaceRootFolderId);
       expect(resA.adminFolder.memberRootFolderId).toBe(resB.adminFolder.memberRootFolderId);
-      expect(drive.getCreateCalls()).toBe(12); // Exactly one complete tree
+      expect(drive.getCreateCalls()).toBe(10); // Exactly one complete flat direct-child tree
     });
 
     it('prevents stale lock owner from deleting a newly acquired lock', async () => {

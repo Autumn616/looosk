@@ -299,6 +299,7 @@ export interface DriveIdentityRegistry {
     firebaseUid: string;
     workspaceId: string;
     driveFolderId: string;
+    role?: 'admin' | 'staff';
     allowReplace?: boolean;
   }): Promise<FirestoreUserDriveIdentity>;
 
@@ -498,10 +499,18 @@ export function createDriveIdentityRegistry(
           'Invalid firebaseUid, workspaceId, or driveFolderId format.'
         );
       }
+      if (params.driveFolderId === params.workspaceId || params.driveFolderId === params.firebaseUid) {
+        throw new DriveIdentityError(
+          400,
+          'DRIVE_IDENTITY_INVALID_ID',
+          'driveFolderId must be an actual Google Drive folder ID, never a workspaceId or Firebase UID.'
+        );
+      }
       const db = getDbOrThrow();
       const ref = db.collection('users').doc(params.firebaseUid);
       const snap = await ref.get();
-      const existing = snap.exists ? parseUserDoc(params.firebaseUid, snap.data() || {}) : null;
+      const existingData = snap.exists ? snap.data() || {} : {};
+      const existing = snap.exists ? parseUserDoc(params.firebaseUid, existingData) : null;
 
       if (!params.allowReplace && existing) {
         if (existing.workspaceId && existing.workspaceId !== params.workspaceId) {
@@ -537,8 +546,12 @@ export function createDriveIdentityRegistry(
         driveFolderId: params.driveFolderId,
         driveFolderUpdatedAt: nowIso,
       };
+      // Preserve existing role if already present; otherwise store requested role ('admin' | 'staff').
+      if (params.role && !asNonEmptyString(existingData.role)) {
+        patch.role = params.role;
+      }
       await ref.set(patch, { merge: true });
-      const merged: Record<string, unknown> = { ...(snap.data() || {}), ...patch };
+      const merged: Record<string, unknown> = { ...existingData, ...patch };
       return parseUserDoc(params.firebaseUid, merged);
     },
 
