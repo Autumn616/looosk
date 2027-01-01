@@ -3,6 +3,7 @@ import type { PostgresExecutor } from './postgresPool.ts';
 export interface PostgresMigrationDefinition {
   version: number;
   name: string;
+  nonTransactional?: boolean;
   statements: readonly string[];
 }
 
@@ -504,6 +505,26 @@ export const POSTGRES_SYNC_MIGRATIONS: readonly PostgresMigrationDefinition[] = 
         ON workspace_drive_restoration_tasks (workspace_id, status)`,
     ],
   },
+  {
+    version: 11,
+    name: '011_performance_and_dedup_indexes',
+    nonTransactional: true,
+    statements: [
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sync_records_ws_mod_active_seq
+        ON sync_records (workspace_id, module, is_deleted, last_seq_no ASC)`,
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sync_records_ws_mod_owner_active_seq
+        ON sync_records (workspace_id, module, owner_uid, is_deleted, last_seq_no ASC)`,
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sync_records_contacts_email_norm
+        ON sync_records (workspace_id, LOWER(TRIM(COALESCE(data_json->>'email', ''))))
+        WHERE module = 'contacts' AND is_deleted = FALSE`,
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sync_records_companies_name_norm
+        ON sync_records (workspace_id, LOWER(TRIM(regexp_replace(COALESCE(data_json->>'name', ''), '\\s+', ' ', 'g'))))
+        WHERE module = 'companies' AND is_deleted = FALSE`,
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sync_ops_ws_unsynced_seq
+        ON sync_operations (workspace_id, seq_no ASC)
+        WHERE COALESCE(drive_sync_status, 'pending') <> 'synced'`,
+    ],
+  },
 ];
 
 export async function runPostgresSyncMigrations(
@@ -525,6 +546,30 @@ export async function runPostgresSyncMigrations(
 
   for (const migration of POSTGRES_SYNC_MIGRATIONS) {
     if (alreadyApplied.has(migration.version)) {
+      continue;
+    }
+    if (migration.nonTransactional) {
+      await executor.withAdvisoryLock(`schema_migration_${migration.version}`, async () => {
+        const checkAgain = await executor.query<{ version: number }>(
+          'SELECT version FROM schema_migrations WHERE version = $1',
+          [migration.version]
+        );
+        if (checkAgain.rows.length > 0) {
+          return;
+        }
+        const isLivePg = executor.backendKind === 'pg';
+        for (const stmt of migration.statements) {
+          const sql = isLivePg
+            ? stmt
+            : stmt.replace(/CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS/gi, 'CREATE INDEX IF NOT EXISTS');
+          await executor.query(sql);
+        }
+        await executor.query(
+          'INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING',
+          [migration.version, migration.name]
+        );
+        newlyApplied.push(migration.version);
+      });
       continue;
     }
     await executor.transaction(async (tx) => {

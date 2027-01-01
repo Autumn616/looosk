@@ -1,6 +1,5 @@
 import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle,
   AlertTriangle,
   Download,
   GitMerge,
@@ -77,6 +76,9 @@ interface ContactsViewProps {
   canCreateLeads?: boolean;
   canCreateContacts?: boolean;
   canExportReports?: boolean;
+  isHydrating?: boolean;
+  hydrationError?: string | null;
+  onRetryHydration?: () => void;
 }
 
 type LifecycleFilter = 'All' | 'Leads' | 'Qualified' | 'Opportunity' | 'Customer';
@@ -118,6 +120,9 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   canCreateLeads = true,
   canCreateContacts = true,
   canExportReports = true,
+  isHydrating = false,
+  hydrationError = null,
+  onRetryHydration,
 }) => {
   usePerformanceMonitor('ContactsView');
   const canCreateAnyContact = canCreateLeads || canCreateContacts;
@@ -268,6 +273,8 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   };
 
   const duplicateGroups = useMemo<DuplicateGroup[]>(() => {
+    // Defer union-find scan until user opens Duplicate Merger to keep typing/mutations O(1) on large lists.
+    if (!dedupeOpen || contacts.length < 2) return [];
     const parent = new Map<string, string>();
     const reasonByPair = new Map<string, string>();
     contacts.forEach((c) => parent.set(c.id, c.id));
@@ -332,7 +339,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       }
     });
     return result;
-  }, [contacts]);
+  }, [contacts, dedupeOpen]);
 
   const filtered = useMemo(() => {
     const q = debouncedQuery.trim().toLowerCase();
@@ -569,6 +576,18 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             <span>Smart Import CSV</span>
           </button>
 
+          {contacts.length > 1 && (
+            <button
+              type="button"
+              onClick={() => setDedupeOpen(true)}
+              data-testid="contacts-find-duplicates"
+              className="h-8 sm:h-9 px-3 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <GitMerge className="w-3.5 h-3.5" />
+              <span>Find Duplicates</span>
+            </button>
+          )}
+
           {interfaceMode === 'complete' && (
             <button
               type="button"
@@ -614,29 +633,6 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             className="underline font-medium cursor-pointer shrink-0"
           >
             Dismiss
-          </button>
-        </div>
-      )}
-
-      {duplicateGroups.length > 0 && (
-        <div className="bg-amber-50/70 dark:bg-amber-950/45 border border-amber-200 dark:border-amber-800/70 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start sm:items-center gap-2.5">
-            <AlertCircle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
-            <div className="text-xs text-amber-900 dark:text-amber-200">
-              <span className="font-semibold">
-                Duplicate Radar found {duplicateGroups.length}{' '}
-                {duplicateGroups.length === 1 ? 'duplicate cluster' : 'duplicate clusters'}
-              </span>{' '}
-              sharing an email, phone number, or full name. Merge them cleanly without losing linked deals or tasks.
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => setDedupeOpen(true)}
-            className="px-3 py-1.5 text-xs font-medium text-amber-900 dark:text-amber-200 bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700/70 hover:bg-amber-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 self-start sm:self-auto cursor-pointer"
-          >
-            <GitMerge className="w-3.5 h-3.5" />
-            <span>Review &amp; Merge ({duplicateGroups.length})</span>
           </button>
         </div>
       )}
@@ -840,21 +836,46 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             </tr>
           }
           emptyState={
-            <>
-              <p className="text-sm font-medium text-slate-900 dark:text-[#F8FAFC]">No contacts found</p>
-              <p className="text-xs text-slate-500 dark:text-[#94A3B8] mt-1">
-                Add your first lead or import an existing CSV list.
-              </p>
-              <button
-                type="button"
-                disabled={!canCreateAnyContact}
-                title={!canCreateAnyContact ? 'Permission required: Create Leads or Create Contacts' : undefined}
-                onClick={() => canCreateAnyContact && onNewContact()}
-                className="mt-3 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer studio-press disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                Add Contact
-              </button>
-            </>
+            isHydrating && contacts.length === 0 ? (
+              <div data-testid="contacts-loading-state" className="space-y-2 py-4 max-w-sm mx-auto">
+                <div className="h-4 w-44 mx-auto rounded bg-slate-200 dark:bg-slate-800 animate-pulse" />
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Restoring contacts from database &amp; cloud storage...
+                </p>
+              </div>
+            ) : hydrationError && contacts.length === 0 ? (
+              <div data-testid="contacts-error-state" className="space-y-2 py-2">
+                <p className="text-sm font-medium text-rose-700 dark:text-rose-300">
+                  Unable to load contacts
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">{hydrationError}</p>
+                {onRetryHydration && (
+                  <button
+                    type="button"
+                    onClick={onRetryHydration}
+                    className="mt-2 px-3.5 py-1.5 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded-lg cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                <p className="text-sm font-medium text-slate-900 dark:text-[#F8FAFC]">No contacts found</p>
+                <p className="text-xs text-slate-500 dark:text-[#94A3B8] mt-1">
+                  Add your first lead or import an existing CSV list.
+                </p>
+                <button
+                  type="button"
+                  disabled={!canCreateAnyContact}
+                  title={!canCreateAnyContact ? 'Permission required: Create Leads or Create Contacts' : undefined}
+                  onClick={() => canCreateAnyContact && onNewContact()}
+                  className="mt-3 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer studio-press disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  Add Contact
+                </button>
+              </>
+            )
           }
           renderRow={(c) => (
             <tr

@@ -36,6 +36,8 @@ export interface ParquetColumnSchema {
   nullable: boolean;
 }
 
+export const DEFAULT_PARQUET_ROW_GROUP_SIZE = 5000;
+
 export interface ParquetTableMetadata {
   version: number;
   numRows: number;
@@ -43,6 +45,7 @@ export interface ParquetTableMetadata {
   schema: ParquetColumnSchema[];
   keyValueMetadata: Record<string, string>;
   createdBy: string;
+  rowGroupCount?: number;
 }
 
 export type ParquetScalar = string | number | bigint | boolean | null | undefined;
@@ -670,12 +673,14 @@ export function writeParquetTable(params: {
   codec?: ParquetCodecName;
   keyValueMetadata?: Record<string, string>;
   createdBy?: string;
+  rowGroupSize?: number;
 }): {
   bytes: Buffer;
   sha256: string;
   sizeBytes: number;
   numRows: number;
   codec: ParquetCodecName;
+  rowGroupCount: number;
 } {
   if (!params.schema.length) {
     throw new Error('Parquet schema must define at least one column.');
@@ -690,6 +695,12 @@ export function writeParquetTable(params: {
   const codec: ParquetCodecName = params.codec ?? resolveDefaultParquetCodec();
   const createdBy = params.createdBy ?? 'Veylo CRM ParquetWriter/2.1';
   const numRows = params.rows.length;
+  const effectiveRowGroupSize =
+    typeof params.rowGroupSize === 'number' &&
+    Number.isFinite(params.rowGroupSize) &&
+    params.rowGroupSize >= 1
+      ? Math.floor(params.rowGroupSize)
+      : DEFAULT_PARQUET_ROW_GROUP_SIZE;
 
   const bodyParts: Buffer[] = [PARQUET_MAGIC];
   let currentOffset = PARQUET_MAGIC.length;
@@ -704,53 +715,72 @@ export function writeParquetTable(params: {
     numValues: number;
   }
 
-  const writtenCols: WrittenColumnMeta[] = [];
-  let rowGroupTotalBytes = 0;
+  interface WrittenRowGroup {
+    columns: WrittenColumnMeta[];
+    totalByteSize: number;
+    numRows: number;
+  }
+
+  const writtenRowGroups: WrittenRowGroup[] = [];
 
   if (numRows > 0) {
-    for (const col of params.schema) {
-      const physicalType = logicalToPhysical(col.type);
-      const defLevels: number[] = [];
-      const nonNullValues: Array<string | number | bigint | boolean> = [];
+    for (let rgStart = 0; rgStart < numRows; rgStart += effectiveRowGroupSize) {
+      const rgEnd = Math.min(numRows, rgStart + effectiveRowGroupSize);
+      const rgNumRows = rgEnd - rgStart;
+      const writtenCols: WrittenColumnMeta[] = [];
+      let rowGroupTotalBytes = 0;
 
-      for (const row of params.rows) {
-        const raw = row[col.name];
-        if (raw === null || raw === undefined) {
-          if (!col.nullable) {
-            throw new Error(`Non-nullable Parquet column "${col.name}" received null/undefined.`);
+      for (const col of params.schema) {
+        const physicalType = logicalToPhysical(col.type);
+        const defLevels: number[] = [];
+        const nonNullValues: Array<string | number | bigint | boolean> = [];
+
+        for (let rIdx = rgStart; rIdx < rgEnd; rIdx += 1) {
+          const row = params.rows[rIdx]!;
+          const raw = row[col.name];
+          if (raw === null || raw === undefined) {
+            if (!col.nullable) {
+              throw new Error(`Non-nullable Parquet column "${col.name}" received null/undefined.`);
+            }
+            defLevels.push(0);
+          } else {
+            defLevels.push(1);
+            nonNullValues.push(raw);
           }
-          defLevels.push(0);
-        } else {
-          defLevels.push(1);
-          nonNullValues.push(raw);
         }
+
+        const defBuf = col.nullable ? encodeDefinitionLevels(defLevels) : Buffer.alloc(0);
+        const valBuf = encodePlainValues(col.type, nonNullValues);
+        const uncompressedPage = Buffer.concat([defBuf, valBuf]);
+        const compressedPage = compressBlock(uncompressedPage, codec);
+        const headerBuf = writePageHeader({
+          uncompressedPageSize: uncompressedPage.length,
+          compressedPageSize: compressedPage.length,
+          numValues: rgNumRows,
+        });
+
+        const dataPageOffset = currentOffset;
+        bodyParts.push(headerBuf, compressedPage);
+        const chunkDiskSize = headerBuf.length + compressedPage.length;
+        const chunkUncompressedSize = headerBuf.length + uncompressedPage.length;
+        currentOffset += chunkDiskSize;
+        rowGroupTotalBytes += chunkDiskSize;
+
+        writtenCols.push({
+          col,
+          physicalType,
+          fileOffset: dataPageOffset,
+          dataPageOffset,
+          totalUncompressedSize: chunkUncompressedSize,
+          totalCompressedSize: chunkDiskSize,
+          numValues: rgNumRows,
+        });
       }
 
-      const defBuf = col.nullable ? encodeDefinitionLevels(defLevels) : Buffer.alloc(0);
-      const valBuf = encodePlainValues(col.type, nonNullValues);
-      const uncompressedPage = Buffer.concat([defBuf, valBuf]);
-      const compressedPage = compressBlock(uncompressedPage, codec);
-      const headerBuf = writePageHeader({
-        uncompressedPageSize: uncompressedPage.length,
-        compressedPageSize: compressedPage.length,
-        numValues: numRows,
-      });
-
-      const dataPageOffset = currentOffset;
-      bodyParts.push(headerBuf, compressedPage);
-      const chunkDiskSize = headerBuf.length + compressedPage.length;
-      const chunkUncompressedSize = headerBuf.length + uncompressedPage.length;
-      currentOffset += chunkDiskSize;
-      rowGroupTotalBytes += chunkDiskSize;
-
-      writtenCols.push({
-        col,
-        physicalType,
-        fileOffset: dataPageOffset,
-        dataPageOffset,
-        totalUncompressedSize: chunkUncompressedSize,
-        totalCompressedSize: chunkDiskSize,
-        numValues: numRows,
+      writtenRowGroups.push({
+        columns: writtenCols,
+        totalByteSize: rowGroupTotalBytes,
+        numRows: rgNumRows,
       });
     }
   }
@@ -788,33 +818,35 @@ export function writeParquetTable(params: {
   fw.writeI64Field(3, numRows);
 
   // field 4: row_groups (0 row groups when empty for maximum external reader compatibility)
-  if (numRows === 0) {
+  if (writtenRowGroups.length === 0) {
     fw.writeListFieldBegin(4, T_STRUCT, 0);
   } else {
-    fw.writeListFieldBegin(4, T_STRUCT, 1);
-    fw.writeStructBegin();
-    fw.writeListFieldBegin(1, T_STRUCT, writtenCols.length);
-    for (const wc of writtenCols) {
+    fw.writeListFieldBegin(4, T_STRUCT, writtenRowGroups.length);
+    for (const rg of writtenRowGroups) {
       fw.writeStructBegin();
-      fw.writeI64Field(2, wc.fileOffset);
-      fw.writeStructFieldBegin(3); // meta_data: ColumnMetaData
-      fw.writeI32Field(1, THRIFT_PHYSICAL_TYPE[wc.physicalType]);
-      fw.writeListFieldBegin(2, T_I32, 2);
-      fw.writeI32Elem(THRIFT_ENCODING_PLAIN);
-      fw.writeI32Elem(THRIFT_ENCODING_RLE);
-      fw.writeListFieldBegin(3, T_BINARY, 1);
-      fw.writeStringElem(wc.col.name);
-      fw.writeI32Field(4, THRIFT_CODEC[codec]);
-      fw.writeI64Field(5, wc.numValues);
-      fw.writeI64Field(6, wc.totalUncompressedSize);
-      fw.writeI64Field(7, wc.totalCompressedSize);
-      fw.writeI64Field(9, wc.dataPageOffset);
-      fw.writeStructEnd(); // ColumnMetaData
-      fw.writeStructEnd(); // ColumnChunk
+      fw.writeListFieldBegin(1, T_STRUCT, rg.columns.length);
+      for (const wc of rg.columns) {
+        fw.writeStructBegin();
+        fw.writeI64Field(2, wc.fileOffset);
+        fw.writeStructFieldBegin(3); // meta_data: ColumnMetaData
+        fw.writeI32Field(1, THRIFT_PHYSICAL_TYPE[wc.physicalType]);
+        fw.writeListFieldBegin(2, T_I32, 2);
+        fw.writeI32Elem(THRIFT_ENCODING_PLAIN);
+        fw.writeI32Elem(THRIFT_ENCODING_RLE);
+        fw.writeListFieldBegin(3, T_BINARY, 1);
+        fw.writeStringElem(wc.col.name);
+        fw.writeI32Field(4, THRIFT_CODEC[codec]);
+        fw.writeI64Field(5, wc.numValues);
+        fw.writeI64Field(6, wc.totalUncompressedSize);
+        fw.writeI64Field(7, wc.totalCompressedSize);
+        fw.writeI64Field(9, wc.dataPageOffset);
+        fw.writeStructEnd(); // ColumnMetaData
+        fw.writeStructEnd(); // ColumnChunk
+      }
+      fw.writeI64Field(2, rg.totalByteSize); // total_byte_size
+      fw.writeI64Field(3, rg.numRows); // num_rows
+      fw.writeStructEnd(); // RowGroup
     }
-    fw.writeI64Field(2, rowGroupTotalBytes); // total_byte_size
-    fw.writeI64Field(3, numRows); // num_rows
-    fw.writeStructEnd(); // RowGroup
   }
 
   // field 5: key_value_metadata
@@ -845,6 +877,7 @@ export function writeParquetTable(params: {
     sizeBytes: bytes.byteLength,
     numRows,
     codec,
+    rowGroupCount: writtenRowGroups.length,
   };
 }
 
@@ -1097,6 +1130,7 @@ export function readParquetTable(raw: Uint8Array | Buffer): DecodedParquetTable 
       schema,
       keyValueMetadata,
       createdBy,
+      rowGroupCount: rowGroups.length,
     },
     rows,
     sha256: crypto.createHash('sha256').update(buf).digest('hex'),

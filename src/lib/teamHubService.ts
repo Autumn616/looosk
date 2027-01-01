@@ -577,8 +577,8 @@ export class TeamHubService {
       };
       state.roundRobinEnabled = Boolean(loaded.teamSettings.roundRobinEnabled);
     }
+    this.hydratedWorkspaces.add(workspaceId);
     if (loaded.mode === 'cloud_byos_server_brokered') {
-      this.hydratedWorkspaces.add(workspaceId);
       return {
         mode: loaded.mode,
         provider: loaded.provider ?? 'none',

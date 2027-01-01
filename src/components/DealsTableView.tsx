@@ -35,6 +35,9 @@ interface DealsTableViewProps {
   isCompanyAdmin?: boolean;
   onRequestReopenDeal?: (deal: Deal) => void;
   canManageDeals?: boolean;
+  isHydrating?: boolean;
+  hydrationError?: string | null;
+  onRetryHydration?: () => void;
 }
 
 export const DealsTableView: React.FC<DealsTableViewProps> = ({
@@ -51,6 +54,9 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
   isCompanyAdmin = false,
   onRequestReopenDeal,
   canManageDeals = true,
+  isHydrating = false,
+  hydrationError = null,
+  onRetryHydration,
 }) => {
   usePerformanceMonitor('DealsTableView');
   const [editingValueId, setEditingValueId] = useState<string | null>(null);
@@ -262,7 +268,34 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
               {interfaceMode === 'complete' && <th className="py-2.5 px-4">Priority</th>}
             </tr>
           }
-          emptyState={<span className="text-slate-500 dark:text-[#94A3B8]">No deals match your current filters.</span>}
+          emptyState={
+            isHydrating && deals.length === 0 ? (
+              <div data-testid="deals-loading-state" className="space-y-2 py-4 max-w-sm mx-auto">
+                <div className="h-4 w-40 mx-auto rounded bg-slate-200 dark:bg-slate-800 animate-pulse" />
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Restoring deals from database &amp; cloud storage...
+                </p>
+              </div>
+            ) : hydrationError && deals.length === 0 ? (
+              <div data-testid="deals-error-state" className="space-y-2 py-2">
+                <p className="text-sm font-medium text-rose-700 dark:text-rose-300">
+                  Unable to load deals
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">{hydrationError}</p>
+                {onRetryHydration && (
+                  <button
+                    type="button"
+                    onClick={onRetryHydration}
+                    className="mt-2 px-3.5 py-1.5 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded-lg cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            ) : (
+              <span className="text-slate-500 dark:text-[#94A3B8]">No deals match your current filters.</span>
+            )
+          }
           renderRow={(deal) => {
             const isOpen = deal.status === 'Open';
             const dealCurr = deal.currencyCode || currency;
