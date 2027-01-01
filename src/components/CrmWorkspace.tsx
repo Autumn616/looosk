@@ -335,8 +335,12 @@ export function CrmWorkspace() {
   const isAuthenticatedLive = Boolean(!demoEntryActive && user && !needsEmailVerification);
   const isHydrating = Boolean(
     isAuthenticatedLive &&
+      !syncUiState.restoreError &&
+      syncUiState.postgresAvailable &&
       (loadingData ||
-        (!workspace && !syncUiState.restoreError && syncUiState.postgresAvailable))
+        syncUiState.detailedState === 'restoring' ||
+        syncUiState.hasCompletedInitialRestore === false ||
+        !workspace)
   );
   const hydrationError = isAuthenticatedLive
     ? syncUiState.restoreError ||
@@ -2171,6 +2175,9 @@ export function CrmWorkspace() {
                         isCompanyAdmin={effectiveIsAdmin}
                         canManageDeals={canManageDealsPerm}
                         canManageSalesPipeline={canManageSalesPipelinePerm}
+                        isHydrating={isHydrating}
+                        hydrationError={hydrationError}
+                        onRetryHydration={() => void actions.refreshSyncState()}
                       />
                     )}
 
@@ -2202,6 +2209,9 @@ export function CrmWorkspace() {
                         canCreateLeads={canCreateLeadsPerm}
                         canCreateContacts={canCreateContactsPerm}
                         canExportReports={canExportReportsPerm}
+                        isHydrating={isHydrating}
+                        hydrationError={hydrationError}
+                        onRetryHydration={() => void actions.refreshSyncState()}
                       />
                     )}
 
@@ -2230,6 +2240,9 @@ export function CrmWorkspace() {
                         }}
                         canCreateCompanies={canCreateCompaniesPerm}
                         canExportReports={canExportReportsPerm}
+                        isHydrating={isHydrating}
+                        hydrationError={hydrationError}
+                        onRetryHydration={() => void actions.refreshSyncState()}
                       />
                     )}
 
@@ -2261,6 +2274,9 @@ export function CrmWorkspace() {
                         isCompanyAdmin={effectiveIsAdmin}
                         onNavigateSettings={() => handleOpenSettingsTab('byos')}
                         canExportReports={canExportReportsPerm}
+                        isHydrating={isHydrating}
+                        hydrationError={hydrationError}
+                        onRetryHydration={() => void actions.refreshSyncState()}
                       />
                     )}
 
@@ -2276,6 +2292,9 @@ export function CrmWorkspace() {
                           }
                           setActiveModal({ kind: 'activity' });
                         }}
+                        isHydrating={isHydrating}
+                        hydrationError={hydrationError}
+                        onRetryHydration={() => void actions.refreshSyncState()}
                       />
                     )}
 

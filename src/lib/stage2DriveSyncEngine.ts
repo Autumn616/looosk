@@ -264,6 +264,8 @@ export interface Stage2SchedulerTelemetry {
   schedulerActive: boolean;
   runningCycle: boolean;
   pollIntervalMs: number;
+  idlePersistenceMs: number;
+  pendingIdleTimersCount: number;
   lastCycleStartedAt: string | null;
   lastCycleSucceededAt: string | null;
   lastCycleFailedAt: string | null;
@@ -286,6 +288,8 @@ export interface Stage2DriveSyncStatus {
   syncedOpsCount: number;
   lastVerifiedDriveSaveAt: string | null;
   nextRetryAt: string | null;
+  scheduledPersistenceAt?: string | null;
+  inactivityIdleMinutes?: number;
   lastError: string | null;
   parquetCodec: ParquetCodecName;
   collections: WorkspaceDriveCollectionSyncRecord[];
@@ -502,6 +506,11 @@ export interface Stage2DriveSyncEngineOptions {
     layoutMode?: 'two_level' | 'legacy_three_level';
     identitySource?: 'firestore' | 'folder_registry' | 'postgres_connection';
   } | null>;
+  /**
+   * Maximum number of historical journal entries retained in changes.jsonl below the
+   * SHA-256-verified Parquet snapshot watermark during compaction (default: 200).
+   */
+  journalCompactionTailSize?: number;
 }
 
 class Stage2CorruptJournalError extends Error {
@@ -657,6 +666,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
     options.workerId ||
     `s2_${process.pid}_${crypto.randomBytes(6).toString('hex')}`;
   const localLocks = new Map<string, Promise<unknown>>();
+  const idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let pollerTimer: ReturnType<typeof setInterval> | null = null;
   let runningCycle = false;
   let lastCycleStartedAt: string | null = null;
@@ -1376,7 +1386,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
     const [conn, wsStateRes, opsCountsRes, collections, nextRetryRes] = await Promise.all([
       options.repository.getConnection(workspaceId),
       options.executor.query<Record<string, unknown>>(
-        `SELECT last_accepted_seq_no, drive_sync_status, drive_last_synced_seq,
+        `SELECT last_accepted_seq_no, last_accepted_change_at, drive_sync_status, drive_last_synced_seq,
                 drive_next_retry_at, drive_last_error, last_verified_at
          FROM sync_workspace_state
          WHERE workspace_id = $1`,
@@ -1488,6 +1498,15 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
       ? collections.find((c) => c.lastError)?.lastError ?? (reconnectRequired ? conn?.lastError ?? null : null)
       : (wsRow?.drive_last_error as string | null) ?? conn?.lastError ?? null;
 
+    const lastAcceptedChangeMs = wsRow?.last_accepted_change_at
+      ? new Date(String(wsRow.last_accepted_change_at)).getTime()
+      : NaN;
+    const scheduledPersistenceAt =
+      (counts.pending > 0 || (!scopeUid && lastAcceptedSeqNo > lastSyncedSeqNo)) &&
+      Number.isFinite(lastAcceptedChangeMs)
+        ? new Date(lastAcceptedChangeMs + defaultIdleCacheReleaseMs).toISOString()
+        : null;
+
     return {
       workspaceId,
       postgresStatus: 'available',
@@ -1501,6 +1520,8 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
       syncedOpsCount: counts.synced,
       lastVerifiedDriveSaveAt: latestVerified,
       nextRetryAt: derivedNextRetry,
+      scheduledPersistenceAt,
+      inactivityIdleMinutes: Math.max(1, Math.round(defaultIdleCacheReleaseMs / 60_000)),
       lastError: scopedLastError,
       parquetCodec: codec,
       collections,
@@ -1519,15 +1540,24 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
       return getStatusInternal(workspaceId, opts);
     },
 
-    async listWorkspacesWithPendingDriveSync(limit = 25): Promise<string[]> {
-      const nowIso = new Date(nowMs()).toISOString();
+    async listWorkspacesWithPendingDriveSync(
+      limit = 25,
+      idleMs = defaultIdleCacheReleaseMs
+    ): Promise<string[]> {
+      const currentMs = nowMs();
+      const nowIso = new Date(currentMs).toISOString();
+      const idleCutoffIso = new Date(currentMs - Math.max(1, idleMs)).toISOString();
       const res = await options.executor.query<{ workspace_id: string }>(
         `SELECT DISTINCT o.workspace_id
          FROM sync_operations o
          INNER JOIN workspace_drive_connections c ON c.workspace_id = o.workspace_id
+         LEFT JOIN sync_workspace_state s ON s.workspace_id = o.workspace_id
          WHERE c.connection_status IN ('ready', 'connected')
            AND (
-             COALESCE(o.drive_sync_status, 'pending') = 'pending'
+             (
+               COALESCE(o.drive_sync_status, 'pending') = 'pending'
+               AND COALESCE(s.last_accepted_change_at, o.server_received_at) <= $4::timestamptz
+             )
              OR (
                o.drive_sync_status = 'failed'
                AND o.drive_sync_attempts < $3::integer
@@ -1540,7 +1570,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
            )
          ORDER BY o.workspace_id ASC
          LIMIT $2`,
-        [nowIso, Math.max(1, Math.min(100, limit)), maxRetryAttempts]
+        [nowIso, Math.max(1, Math.min(100, limit)), maxRetryAttempts, idleCutoffIso]
       );
       return res.rows.map((r) => String(r.workspace_id));
     },
@@ -2887,9 +2917,55 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
                 payload: op.payload,
               });
             }
-            const mergedEntries = Array.from(byOpId.values()).sort(
+            const allMergedEntries = Array.from(byOpId.values()).sort(
               (a, b) => Number(a.seqNo || 0) - Number(b.seqNo || 0)
             );
+            // Safe journal compaction: runs STRICTLY AFTER the new Parquet snapshot (`partName`)
+            // was uploaded, SHA-256 verified, and row-count decoded via readParquetTable above.
+            // Always retain:
+            //   1) Any entry newer than the verified watermark (`seqNo > compactionWatermarkSeq`),
+            //   2) Every operation claimed in this sync cycle (`claimedOpIdSet`), and
+            //   3) A bounded safety tail (`compactionTailSize`, default 200) of historical entries.
+            const compactionTailSize =
+              typeof options.journalCompactionTailSize === 'number' &&
+              Number.isFinite(options.journalCompactionTailSize) &&
+              options.journalCompactionTailSize >= 0
+                ? Math.floor(options.journalCompactionTailSize)
+                : 200;
+            const compactionWatermarkSeq = Math.max(
+              groupWatermarkSeq,
+              existingCol?.lastSyncedSeq ?? 0
+            );
+            const claimedOpIdSet = new Set(claimedOps.map((o) => o.operationId));
+            let mergedEntries = allMergedEntries;
+            if (allMergedEntries.length > compactionTailSize && compactionWatermarkSeq > 0) {
+              const mustKeepIds = new Set<string>();
+              const olderEntries: Array<Record<string, unknown>> = [];
+              for (const entry of allMergedEntries) {
+                const opId = typeof entry.operationId === 'string' ? entry.operationId : '';
+                const entrySeq = Number(entry.seqNo || 0);
+                if (
+                  entrySeq > compactionWatermarkSeq ||
+                  (opId && claimedOpIdSet.has(opId))
+                ) {
+                  if (opId) mustKeepIds.add(opId);
+                } else {
+                  olderEntries.push(entry);
+                }
+              }
+              const tailToKeep =
+                compactionTailSize > 0
+                  ? olderEntries.slice(Math.max(0, olderEntries.length - compactionTailSize))
+                  : [];
+              for (const entry of tailToKeep) {
+                const opId = typeof entry.operationId === 'string' ? entry.operationId : '';
+                if (opId) mustKeepIds.add(opId);
+              }
+              mergedEntries = allMergedEntries.filter((entry) => {
+                const opId = typeof entry.operationId === 'string' ? entry.operationId : '';
+                return opId ? mustKeepIds.has(opId) : false;
+              });
+            }
             const journalText = mergedEntries.map((e) => JSON.stringify(e)).join('\n');
             const journalBytes = Buffer.from(journalText ? `${journalText}\n` : '', 'utf8');
             const journalSha = sha256Hex(journalBytes);
@@ -3638,11 +3714,60 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
           return buf;
         };
 
+        type CachedPgRecord = {
+          revision: number;
+          ownerUid: string;
+          data: Record<string, unknown>;
+          isDeleted: boolean;
+          deletedAt: string | null;
+          lastOpId: string;
+          hash: string;
+        };
+        const pgModuleCache = new Map<string, Map<string, CachedPgRecord>>();
+        const reportedOnlyInPgKeys = new Set<string>();
+        const [unsyncedRecordKeys, openConflictRecordKeys] = await Promise.all([
+          options.syncHub.listUnsyncedRecordKeys(workspaceId),
+          options.syncHub.listOpenConflictKeys(workspaceId),
+        ]);
+
+        const getPgModuleMap = async (
+          collectionName: string,
+          fallbackOwnerUid: string
+        ): Promise<Map<string, CachedPgRecord>> => {
+          const cached = pgModuleCache.get(collectionName);
+          if (cached) return cached;
+          const pgRes = await options.executor.query<Record<string, unknown>>(
+            `SELECT record_id, current_revision, owner_uid, data_json, is_deleted, deleted_at, last_operation_id
+             FROM sync_records
+             WHERE workspace_id = $1 AND module = $2`,
+            [workspaceId, collectionName]
+          );
+          const pgMap = new Map<string, CachedPgRecord>();
+          for (const r of pgRes.rows) {
+            const data = safeParseJsonObject(r.data_json);
+            const recOwner = r.owner_uid ? String(r.owner_uid) : fallbackOwnerUid;
+            pgMap.set(String(r.record_id), {
+              revision: Number(r.current_revision || 1),
+              ownerUid: recOwner,
+              data,
+              isDeleted: Boolean(r.is_deleted),
+              deletedAt: r.deleted_at instanceof Date
+                ? r.deleted_at.toISOString()
+                : r.deleted_at ? String(r.deleted_at) : null,
+              lastOpId: String(r.last_operation_id || 'pg'),
+              hash: canonicalDataHash(data),
+            });
+          }
+          pgModuleCache.set(collectionName, pgMap);
+          return pgMap;
+        };
+
         const reconcileRecordMap = async (p: {
           collectionName: string;
           fallbackOwnerUid: string;
           driveRecords: Map<string, ReconstructedDriveRecord>;
           isSingletonCollection?: boolean;
+          includeAllOwnersInPgOnly?: boolean;
           sourceKind: Stage2DrivePullCollectionReport['source'];
           manifestFileId?: string | null;
         }): Promise<Stage2DrivePullCollectionReport> => {
@@ -3659,45 +3784,14 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
             tombstonesPreservedCount: 0,
           };
 
-          const pgRes = await options.executor.query<Record<string, unknown>>(
-            `SELECT record_id, current_revision, owner_uid, data_json, is_deleted, deleted_at, last_operation_id
-             FROM sync_records
-             WHERE workspace_id = $1 AND module = $2`,
-            [workspaceId, p.collectionName]
-          );
-          const pgMap = new Map<
-            string,
-            {
-              revision: number;
-              ownerUid: string;
-              data: Record<string, unknown>;
-              isDeleted: boolean;
-              deletedAt: string | null;
-              lastOpId: string;
-              hash: string;
-            }
-          >();
-          for (const r of pgRes.rows) {
-            const data = safeParseJsonObject(r.data_json);
-            const recOwner = r.owner_uid ? String(r.owner_uid) : p.fallbackOwnerUid;
-            pgMap.set(String(r.record_id), {
-              revision: Number(r.current_revision || 1),
-              ownerUid: recOwner,
-              data,
-              isDeleted: Boolean(r.is_deleted),
-              deletedAt: r.deleted_at instanceof Date
-                ? r.deleted_at.toISOString()
-                : r.deleted_at ? String(r.deleted_at) : null,
-              lastOpId: String(r.last_operation_id || 'pg'),
-              hash: canonicalDataHash(data),
-            });
-          }
+          const pgMap = await getPgModuleMap(p.collectionName, p.fallbackOwnerUid);
 
           const seenIds = new Set<string>();
           for (const driveRec of p.driveRecords.values()) {
             const recId = driveRec.recordId;
             if (!recId) continue;
             seenIds.add(recId);
+            const recKey = `${p.collectionName}::${recId}`;
             const pg = pgMap.get(recId);
 
             const isStage1Source = p.sourceKind.startsWith('stage1_');
@@ -3720,6 +3814,15 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
                     isDeleted: true,
                     deletedAtIso: driveRec.deletedAt || driveRec.updatedAt,
                     driveSyncStatus: restoreDriveSyncStatus,
+                  });
+                  pgMap.set(recId, {
+                    revision: driveRec.revision,
+                    ownerUid: driveRec.ownerUid,
+                    data: driveRec.data,
+                    isDeleted: true,
+                    deletedAt: driveRec.deletedAt || driveRec.updatedAt,
+                    lastOpId: `drive_restore_${recId}`,
+                    hash: canonicalDataHash(driveRec.data),
                   });
                 }
                 report.tombstonesPreservedCount += 1;
@@ -3751,6 +3854,15 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
                 if (restoreRes.restored) {
                   report.restoredCount += 1;
                   result.restoredCount += 1;
+                  pgMap.set(recId, {
+                    revision: driveRec.revision,
+                    ownerUid: driveRec.ownerUid,
+                    data: driveRec.data,
+                    isDeleted: false,
+                    deletedAt: null,
+                    lastOpId: `drive_restore_${recId}`,
+                    hash: canonicalDataHash(driveRec.data),
+                  });
                   if (isStage1Source) {
                     result.stage1ScheduledForStage2Count += 1;
                   }
@@ -3764,6 +3876,8 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
 
             // Record exists in PostgreSQL
             const driveHash = canonicalDataHash(driveRec.data);
+            const hasLocalUnsynced = unsyncedRecordKeys.has(recKey);
+            const hasOpenConflict = openConflictRecordKeys.has(recKey);
 
             // Protect PostgreSQL soft-deleted tombstones from accidental resurrection
             if (pg.isDeleted) {
@@ -3797,6 +3911,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
                     pgOwnerUid: pg.ownerUid,
                     isDeleteConflict: true,
                   });
+                  openConflictRecordKeys.add(recKey);
                   result.conflictsCreated.push(confRes.conflict);
                 }
               } else {
@@ -3827,6 +3942,39 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
                   driveRevision: driveRec.revision,
                   pgRevision: pg.revision,
                 });
+                if (!hasLocalUnsynced && !hasOpenConflict && applyMode === 'apply') {
+                  // Clean stale PG record: Drive cleanly deleted it at a strictly higher revision with zero unsynced PG ops
+                  const ffRes = await options.syncHub.fastForwardRecordFromDrive({
+                    workspaceId,
+                    module: p.collectionName,
+                    recordId: recId,
+                    ownerUid: driveRec.ownerUid,
+                    revision: driveRec.revision,
+                    data: driveRec.data,
+                    actorUid: params.actorUid,
+                    actorName: isStage1Source ? 'Stage 1 Archive Recovery' : 'Google Drive Reconciliation',
+                    updatedAtIso: driveRec.updatedAt,
+                    isDeleted: true,
+                    deletedAtIso: driveRec.deletedAt || driveRec.updatedAt,
+                    driveSyncStatus: restoreDriveSyncStatus,
+                  });
+                  if (ffRes.updated) {
+                    report.restoredCount += 1;
+                    result.restoredCount += 1;
+                    report.tombstonesPreservedCount += 1;
+                    result.tombstonesPreservedCount += 1;
+                    pgMap.set(recId, {
+                      revision: driveRec.revision,
+                      ownerUid: driveRec.ownerUid,
+                      data: driveRec.data,
+                      isDeleted: true,
+                      deletedAt: driveRec.deletedAt || driveRec.updatedAt,
+                      lastOpId: `drive_ff_${recId}`,
+                      hash: driveHash,
+                    });
+                    continue;
+                  }
+                }
                 report.conflictCount += 1;
                 result.conflictCount += 1;
                 if (applyMode === 'apply') {
@@ -3842,6 +3990,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
                     pgOwnerUid: pg.ownerUid,
                     isDeleteConflict: true,
                   });
+                  openConflictRecordKeys.add(recKey);
                   result.conflictsCreated.push(confRes.conflict);
                 }
               } else {
@@ -3872,8 +4021,70 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
             } else if (driveRec.revision === pg.revision && driveHash === pg.hash) {
               report.skippedIdenticalCount += 1;
               result.skippedIdenticalCount += 1;
+            } else if (
+              driveRec.revision > pg.revision &&
+              !hasLocalUnsynced &&
+              !hasOpenConflict
+            ) {
+              // Drive has a strictly higher revision while PG has zero unsynced edits and no open conflict -> safe fast-forward
+              result.newerInDrive.push({
+                module: p.collectionName,
+                recordId: recId,
+                ownerUid: pg.ownerUid,
+                driveRevision: driveRec.revision,
+                pgRevision: pg.revision,
+              });
+              if (applyMode === 'apply') {
+                const ffRes = await options.syncHub.fastForwardRecordFromDrive({
+                  workspaceId,
+                  module: p.collectionName,
+                  recordId: recId,
+                  ownerUid: driveRec.ownerUid,
+                  revision: driveRec.revision,
+                  data: driveRec.data,
+                  actorUid: params.actorUid,
+                  actorName: isStage1Source ? 'Stage 1 Archive Recovery' : 'Google Drive Reconciliation',
+                  updatedAtIso: driveRec.updatedAt,
+                  isDeleted: false,
+                  deletedAtIso: null,
+                  driveSyncStatus: restoreDriveSyncStatus,
+                });
+                if (ffRes.updated) {
+                  report.restoredCount += 1;
+                  result.restoredCount += 1;
+                  pgMap.set(recId, {
+                    revision: driveRec.revision,
+                    ownerUid: driveRec.ownerUid,
+                    data: driveRec.data,
+                    isDeleted: false,
+                    deletedAt: null,
+                    lastOpId: `drive_ff_${recId}`,
+                    hash: driveHash,
+                  });
+                  if (isStage1Source) {
+                    result.stage1ScheduledForStage2Count += 1;
+                  }
+                } else {
+                  report.conflictCount += 1;
+                  result.conflictCount += 1;
+                  const confRes = await options.syncHub.recordDrivePullConflict({
+                    workspaceId,
+                    module: p.collectionName,
+                    recordId: recId,
+                    driveRevision: driveRec.revision,
+                    driveData: driveRec.data,
+                    driveOwnerUid: driveRec.ownerUid,
+                    pgData: pg.data,
+                    pgOpId: pg.lastOpId,
+                    pgOwnerUid: pg.ownerUid,
+                    isDeleteConflict: false,
+                  });
+                  openConflictRecordKeys.add(recKey);
+                  result.conflictsCreated.push(confRes.conflict);
+                }
+              }
             } else {
-              // Drive has newer revision OR equal revision with diverging payload -> preserve PG & flag conflict!
+              // Drive has newer revision WITH local unsynced PG ops/conflict OR equal revision with diverging payload -> preserve PG & flag conflict!
               result.newerInDrive.push({
                 module: p.collectionName,
                 recordId: recId,
@@ -3896,13 +4107,20 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
                   pgOwnerUid: pg.ownerUid,
                   isDeleteConflict: false,
                 });
+                openConflictRecordKeys.add(recKey);
                 result.conflictsCreated.push(confRes.conflict);
               }
             }
           }
 
           for (const [recId, pg] of pgMap.entries()) {
-            if (!seenIds.has(recId) && (p.isSingletonCollection || pg.ownerUid === p.fallbackOwnerUid)) {
+            const pgKey = `${p.collectionName}::${recId}`;
+            if (
+              !seenIds.has(recId) &&
+              !reportedOnlyInPgKeys.has(pgKey) &&
+              (p.isSingletonCollection || p.includeAllOwnersInPgOnly || pg.ownerUid === p.fallbackOwnerUid)
+            ) {
+              reportedOnlyInPgKeys.add(pgKey);
               result.onlyInPostgres.push({
                 module: p.collectionName,
                 recordId: recId,
@@ -3929,6 +4147,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
         const targets: PullCollectionTarget[] = [];
         const seenTargetKeys = new Set<string>();
         const coveredStage2RecordKeys = new Set<string>();
+        const failedStage2Modules = new Set<string>();
 
         const allCols = await options.repository.listCollectionSyncsForWorkspace(
           workspaceId,
@@ -4229,6 +4448,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
             });
             result.collections.push(report);
           } catch (err) {
+            failedStage2Modules.add(target.collectionName);
             const safeMsg = redactSecretsForLog(err instanceof Error ? err.message : String(err));
             if (err instanceof Stage2DriveAuthError || /\b401\b|expired|revoked/i.test(safeMsg)) {
               result.reconnectRequired = true;
@@ -4286,7 +4506,11 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
                 deletedAt: string | null = null,
                 revision = 1
               ) => {
-                if (!recordId || coveredStage2RecordKeys.has(`${moduleName}::${recordId}`)) {
+                if (
+                  !recordId ||
+                  failedStage2Modules.has(moduleName) ||
+                  coveredStage2RecordKeys.has(`${moduleName}::${recordId}`)
+                ) {
                   return;
                 }
                 let modMap = stage1Modules.get(moduleName);
@@ -4361,7 +4585,12 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
               }
               // Pure deleted tombstones that were removed from active arrays in Stage 1 snapshot
               for (const t of stage1.tombstones || []) {
-                if (coveredStage2RecordKeys.has(`${t.module}::${t.recordId}`)) continue;
+                if (
+                  failedStage2Modules.has(t.module) ||
+                  coveredStage2RecordKeys.has(`${t.module}::${t.recordId}`)
+                ) {
+                  continue;
+                }
                 const modMap = stage1Modules.get(t.module);
                 if (!modMap || !modMap.has(t.recordId)) {
                   pushStage1Item(
@@ -4381,7 +4610,8 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
                   collectionName: modName,
                   fallbackOwnerUid: params.actorUid,
                   driveRecords,
-                  isSingletonCollection: true,
+                  isSingletonCollection: WORKSPACE_SINGLETON_MODULES.has(modName),
+                  includeAllOwnersInPgOnly: true,
                   sourceKind: stage1.source,
                 });
                 result.collections.push(report);
@@ -4458,6 +4688,34 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
             params.includeLegacyStage1 !== false
           );
 
+        if (
+          applyMode === 'apply' &&
+          isAdmin &&
+          result.restoredCount > 0 &&
+          result.errors.length === 0
+        ) {
+          const opsCheck = await options.executor.query<{ unsynced_cnt: string | number }>(
+            `SELECT COUNT(*) AS unsynced_cnt
+             FROM sync_operations
+             WHERE workspace_id = $1
+               AND COALESCE(drive_sync_status, 'pending') <> 'synced'`,
+            [workspaceId]
+          );
+          if (Number(opsCheck.rows[0]?.unsynced_cnt ?? 0) === 0) {
+            await options.executor.query(
+              `UPDATE sync_workspace_state
+               SET drive_last_synced_seq = GREATEST(drive_last_synced_seq, last_accepted_seq_no),
+                   drive_sync_status = CASE
+                     WHEN drive_sync_status IN ('pending', 'idle') THEN 'synced'
+                     ELSE drive_sync_status
+                   END,
+                   updated_at = NOW()
+               WHERE workspace_id = $1`,
+              [workspaceId]
+            );
+          }
+        }
+
         await finalizeAudit(
           result.errors.length > 0 ? 'completed_with_errors' : 'completed',
           result.errors[0]?.error ?? null
@@ -4509,6 +4767,8 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
         schedulerActive: pollerTimer !== null,
         runningCycle,
         pollIntervalMs,
+        idlePersistenceMs: defaultIdleCacheReleaseMs,
+        pendingIdleTimersCount: idleTimers.size,
         lastCycleStartedAt,
         lastCycleSucceededAt,
         lastCycleFailedAt,
@@ -5710,16 +5970,28 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
         clearInterval(pollerTimer);
         pollerTimer = null;
       }
+      for (const timer of idleTimers.values()) {
+        clearTimeout(timer);
+      }
+      idleTimers.clear();
     },
 
     nudgeWorkspaceSync(workspaceId: string): void {
       if (!pollerTimer) return;
       const targetId = String(workspaceId || '').trim();
       if (!targetId) return;
+      const existing = idleTimers.get(targetId);
+      if (existing) {
+        clearTimeout(existing);
+      }
+      const delayMs = Math.min(Math.max(1, defaultIdleCacheReleaseMs), 2_147_483_647);
       const timer = setTimeout(() => {
-        void this.syncWorkspaceNow({ workspaceId: targetId }).catch(() => undefined);
-      }, 0);
+        idleTimers.delete(targetId);
+        // Re-check authoritative PG inactivity (last_accepted_change_at) before automatic background sync
+        void this.runPendingSyncCycle().catch(() => undefined);
+      }, delayMs);
       timer.unref?.();
+      idleTimers.set(targetId, timer);
     },
   };
 }

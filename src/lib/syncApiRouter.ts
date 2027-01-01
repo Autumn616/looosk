@@ -591,17 +591,23 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       let visibleConflicts: SyncConflictItem[] = conflicts;
       if (!isAdmin && conflicts.length > 0) {
         const directVisMode = await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
+        const hasHistoryConflict = conflicts.some((c) => c.module === 'crmHistory');
         const targetRecs =
-          directVisMode === 'assigned'
-            ? await ready.syncHub.listRecordsSince(workspaceId, 0)
+          directVisMode === 'assigned' && hasHistoryConflict
+            ? await ready.syncHub.listRecordsByModules(workspaceId, [
+                'workspace',
+                'companies',
+                'contacts',
+                'deals',
+                'activities',
+                'quotes',
+                'crmHistory',
+              ])
             : await ready.syncHub.getRecordsByKeys(
                 workspaceId,
                 conflicts.map((c) => ({ module: c.module, recordId: c.recordId }))
               );
-        const visMode =
-          directVisMode === 'assigned'
-            ? await resolveStaffVisibilityMode(workspaceId, targetRecs)
-            : directVisMode;
+        const visMode = directVisMode;
         const visibleIdsByKind =
           visMode === 'assigned'
             ? buildVisibleIdsByKindFromRecords(
@@ -671,6 +677,97 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       });
     } catch (err) {
       handleSyncRouteError(res, err, 'Unable to read workspace sync status.');
+    }
+  });
+
+  // 1a. Keyset-Paginated Module Records Query (Uses idx_sync_records_ws_mod_active_seq)
+  router.get('/api/workspaces/:workspaceId/sync/records', async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const moduleName = typeof req.query.module === 'string' ? req.query.module.trim() : '';
+    if (!moduleName || !ALLOWED_SYNC_MODULES.has(moduleName)) {
+      res.status(400).json({ error: 'Invalid or missing CRM sync module.' });
+      return;
+    }
+    const afterSeqRaw = typeof req.query.afterSeq === 'string' ? Number(req.query.afterSeq) : 0;
+    const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : 200;
+    const includeDeleted = req.query.includeDeleted === 'true' || req.query.includeDeleted === '1';
+
+    const auth = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const ready = getReadySyncDeps(res);
+    if (!ready) return;
+
+    const isAdmin = isCallerAdmin({
+      role: auth.teamCaller.role,
+      isMaster: auth.teamCaller.isMaster,
+    });
+    if (!isAdmin && STAFF_PRIVILEGED_ADMIN_ONLY_MODULES.has(moduleName)) {
+      res.status(403).json({
+        error: `Forbidden: only Company Admins may list ${moduleName} records.`,
+      });
+      return;
+    }
+
+    try {
+      const page = await ready.syncHub.listPaginatedRecordsByModule({
+        workspaceId,
+        module: moduleName,
+        afterSeqNo: Number.isFinite(afterSeqRaw) ? afterSeqRaw : 0,
+        limit: Number.isFinite(limitRaw) ? limitRaw : 200,
+        includeDeleted,
+      });
+
+      if (isAdmin) {
+        res.json({
+          ok: true,
+          module: moduleName,
+          records: page.records,
+          nextAfterSeq: page.nextAfterSeq,
+          hasMore: page.hasMore,
+        });
+        return;
+      }
+
+      const visMode = await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
+      const callerCtx = {
+        uid: auth.caller.uid,
+        role: auth.teamCaller.role,
+        isMaster: auth.teamCaller.isMaster,
+        staffVisibilityMode: visMode,
+      };
+      const visibleRecords = page.records
+        .filter((rec) => {
+          if (moduleName === 'teamNotifications') {
+            return getNotificationRecipientUid(rec.data, rec.ownerUid) === auth.caller.uid;
+          }
+          if (
+            visMode === 'assigned' &&
+            STAFF_ASSIGNED_RESTRICTED_MODULES.has(moduleName)
+          ) {
+            return isRecordDataAccessibleToCaller(rec.module, rec.data, callerCtx, rec.ownerUid);
+          }
+          return true;
+        })
+        .map((rec) => ({
+          ...rec,
+          data: stripPrivateNoteFields(rec.data),
+        }));
+
+      res.json({
+        ok: true,
+        module: moduleName,
+        records: visibleRecords,
+        nextAfterSeq: page.nextAfterSeq,
+        hasMore: page.hasMore,
+      });
+    } catch (err) {
+      handleSyncRouteError(res, err, 'Failed to load paginated CRM records.');
     }
   });
 
@@ -956,7 +1053,14 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
           typeof ready.sseBroker?.getConnectedCount === 'function' &&
           ready.sseBroker.getConnectedCount(workspaceId) > 0
         ) {
-          const latestRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
+          const latestRecs = await ready.syncHub.listRecordsByModules(workspaceId, [
+            'workspace',
+            'companies',
+            'contacts',
+            'deals',
+            'activities',
+            'quotes',
+          ]);
           const nextVisMode = await resolveStaffVisibilityMode(workspaceId, latestRecs);
           ready.sseBroker.refreshWorkspaceClientVisibility(workspaceId, nextVisMode, (caller) =>
             buildVisibleIdsByKindFromRecords(latestRecs, caller, nextVisMode)
@@ -2317,8 +2421,30 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
           role: auth.teamCaller.role,
           isMaster: auth.teamCaller.isMaster,
         });
-        const allRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
-        const visMode = await resolveStaffVisibilityMode(workspaceId, allRecs);
+        const hasSseListeners =
+          typeof ready.sseBroker?.getConnectedCount === 'function' &&
+          ready.sseBroker.getConnectedCount(workspaceId) > 0;
+        const needsLinkGraphForConflict =
+          !isAdmin || (conflict.module === 'workspace' && hasSseListeners);
+        const linkModules = Array.from(
+          new Set([
+            'workspace',
+            'companies',
+            'contacts',
+            'deals',
+            'activities',
+            'quotes',
+            conflict.module,
+          ])
+        );
+        const allRecs = needsLinkGraphForConflict
+          ? await ready.syncHub.listRecordsByModules(workspaceId, linkModules)
+          : await ready.syncHub.getRecordsByKeys(workspaceId, [
+              { module: conflict.module, recordId: conflict.recordId },
+            ]);
+        const visMode = needsLinkGraphForConflict
+          ? await resolveStaffVisibilityMode(workspaceId, allRecs)
+          : await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
         const existingRec =
           allRecs.find((r) => r.module === conflict.module && r.recordId === conflict.recordId) ??
           null;
@@ -2532,18 +2658,29 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
           ? Math.max(0, Math.floor(Number(rawCursor)))
           : 0;
 
-      const [summary, replayOps, allWsRecs, openConflicts] = await Promise.all([
-        ready.syncHub.getWorkspaceStatusSummary(workspaceId),
-        ready.syncHub.listOperationsSince(workspaceId, cursorSeq, 500),
-        ready.syncHub.listRecordsSince(workspaceId, 0),
-        ready.syncHub.listOpenConflicts(workspaceId),
-      ]);
-
-      const visMode = await resolveStaffVisibilityMode(workspaceId, allWsRecs);
       const isStreamAdmin = isCallerAdmin({
         role: verified.role,
         isMaster: verified.isMaster,
       });
+      const [summary, replayOps, allWsRecs, openConflicts] = await Promise.all([
+        ready.syncHub.getWorkspaceStatusSummary(workspaceId),
+        ready.syncHub.listOperationsSince(workspaceId, cursorSeq, 500),
+        isStreamAdmin
+          ? Promise.resolve([] as SyncRecordHead[])
+          : ready.syncHub.listRecordsByModules(workspaceId, [
+              'workspace',
+              'companies',
+              'contacts',
+              'deals',
+              'activities',
+              'quotes',
+            ]),
+        ready.syncHub.listOpenConflicts(workspaceId),
+      ]);
+
+      const visMode = isStreamAdmin
+        ? await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId)
+        : await resolveStaffVisibilityMode(workspaceId, allWsRecs);
       const visibleRecordIdsByKind = !isStreamAdmin
         ? buildVisibleIdsByKindFromRecords(
             allWsRecs,
@@ -2567,6 +2704,15 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       let filteredOpenConflictCount = summary.openConflictCount;
       if (!isStreamAdmin) {
         const recMap = new Map(allWsRecs.map((r) => [`${r.module}::${r.recordId}`, r]));
+        const missingConflictKeys = openConflicts
+          .filter((c) => !recMap.has(`${c.module}::${c.recordId}`))
+          .map((c) => ({ module: c.module, recordId: c.recordId }));
+        if (missingConflictKeys.length > 0) {
+          const extraRecs = await ready.syncHub.getRecordsByKeys(workspaceId, missingConflictKeys);
+          for (const r of extraRecs) {
+            recMap.set(`${r.module}::${r.recordId}`, r);
+          }
+        }
         filteredOpenConflictCount = openConflicts.filter((c) =>
           Boolean(
             sanitizeConflictForCaller(

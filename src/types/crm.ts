@@ -425,6 +425,7 @@ export interface WorkspaceSyncUiState {
   driveNextRetryAt?: string | null;
   driveLastError?: string | null;
   parquetCodec?: string | null;
+  hasCompletedInitialRestore?: boolean;
 }
 
 export type WorkspacePlanId =

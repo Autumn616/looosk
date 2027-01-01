@@ -108,6 +108,9 @@ interface QuotesViewProps {
   isCompanyAdmin?: boolean;
   onNavigateSettings?: () => void;
   canExportReports?: boolean;
+  isHydrating?: boolean;
+  hydrationError?: string | null;
+  onRetryHydration?: () => void;
 }
 
 type FilterTab = 'All' | 'Quote' | 'Invoice' | 'Overdue' | 'Paid';
@@ -141,6 +144,9 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   isCompanyAdmin = true,
   onNavigateSettings,
   canExportReports = true,
+  isHydrating = false,
+  hydrationError = null,
+  onRetryHydration,
 }) => {
   const aiDisabledByOptIn = !isDemoMode && !aiEnabled;
   const effectiveQuoteAiLocked = isDemoMode ? false : aiDisabledByOptIn;
@@ -1019,11 +1025,40 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-[#1E293B] text-sm">
               {filteredQuotes.length === 0 ? (
-                <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-500 dark:text-[#94A3B8]">
-                    No quotes or invoices match your current filter.
-                  </td>
-                </tr>
+                isHydrating && quotes.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} data-testid="quotes-loading-state" className="py-12 text-center">
+                      <div className="h-4 w-44 mx-auto rounded bg-slate-200 dark:bg-slate-800 animate-pulse" />
+                      <p className="mt-2 text-xs text-slate-500 dark:text-[#94A3B8]">
+                        Restoring quotes &amp; invoices from database &amp; cloud storage...
+                      </p>
+                    </td>
+                  </tr>
+                ) : hydrationError && quotes.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} data-testid="quotes-error-state" className="py-12 text-center space-y-2">
+                      <p className="text-sm font-medium text-rose-700 dark:text-rose-300">
+                        Unable to load quotes &amp; invoices
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-[#94A3B8]">{hydrationError}</p>
+                      {onRetryHydration && (
+                        <button
+                          type="button"
+                          onClick={onRetryHydration}
+                          className="mt-2 px-3.5 py-1.5 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded-lg cursor-pointer"
+                        >
+                          Retry
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ) : (
+                  <tr>
+                    <td colSpan={8} className="py-12 text-center text-slate-500 dark:text-[#94A3B8]">
+                      No quotes or invoices match your current filter.
+                    </td>
+                  </tr>
+                )
               ) : (
                 visibleQuotes.map((q) => {
                   const rowCurr = q.currencyCode || currency;

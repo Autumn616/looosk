@@ -1844,6 +1844,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     quotes: 150,
     auditLogs: 100,
   });
+  const modulePageCursorsRef = useRef<
+    Record<string, { afterSeq: number; hasMore: boolean; inFlight: boolean }>
+  >({});
 
   const [oauthRedirectCompleted, setOauthRedirectCompleted] = useState(false);
 
@@ -1915,6 +1918,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     openConflicts: [],
     restoreError: null,
     pendingMemoryDraftsCount: 0,
+    hasCompletedInitialRestore: false,
   }));
 
   const hasUnsyncedChanges =
@@ -6023,12 +6027,40 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     ]
   );
 
-  const loadMoreCollection = useCallback<CrmActions['loadMoreCollection']>((target) => {
-    setPageLimits((prev) => ({
-      ...prev,
-      [target]: prev[target] + 200,
-    }));
-  }, []);
+  const loadMoreCollection = useCallback<CrmActions['loadMoreCollection']>(
+    (target) => {
+      setPageLimits((prev) => ({
+        ...prev,
+        [target]: prev[target] + 200,
+      }));
+      const ctrl = syncControllerRef.current;
+      if (isDemoMode || !ctrl) return;
+      const cur = modulePageCursorsRef.current[target] ?? {
+        afterSeq: 0,
+        hasMore: true,
+        inFlight: false,
+      };
+      if (!cur.hasMore || cur.inFlight) return;
+      modulePageCursorsRef.current[target] = { ...cur, inFlight: true };
+      void ctrl
+        .fetchModuleRecordsPage({
+          module: target,
+          afterSeq: cur.afterSeq,
+          limit: 200,
+        })
+        .then((res) => {
+          modulePageCursorsRef.current[target] = {
+            afterSeq: res.ok ? res.nextAfterSeq : cur.afterSeq,
+            hasMore: res.ok ? res.hasMore : cur.hasMore,
+            inFlight: false,
+          };
+        })
+        .catch(() => {
+          modulePageCursorsRef.current[target] = { ...cur, inFlight: false };
+        });
+    },
+    [isDemoMode]
+  );
 
   const createDeal = useCallback<CrmActions['createDeal']>(
     async (input) => {
@@ -10897,31 +10929,33 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         crmHistoryEvents: nextCrmHistory,
       };
 
-      const normalizedSnap = buildSnapshotFromState({
-        ...(nextWorkspace ? { workspace: nextWorkspace } : {}),
-        companies: nextCompanies,
-        contacts: nextContacts,
-        deals: nextDeals,
-        activities: nextActivities,
-        campaigns: nextCampaigns,
-        quotes: nextQuotes,
-        automations: nextAutomations,
-        bookingLinks: nextBookingLinks,
-        teamMembers: nextTeamMembers,
-        outboundWebhooks: nextOutboundWebhooks,
-        auditLogs: nextAuditLogs,
-        teamSettings: nextTeamSettings,
-        teamNotifications: nextTeamNotifications,
-        teamActivity: nextTeamActivity,
-        crmHistoryEvents: nextCrmHistory,
-      });
-      const fp = getSnapshotFingerprint(normalizedSnap);
-      remoteAppliedFingerprintsRef.current.add(fp);
-      if (remoteAppliedFingerprintsRef.current.size > 20) {
-        const first = remoteAppliedFingerprintsRef.current.values().next().value;
-        if (first) remoteAppliedFingerprintsRef.current.delete(first);
+      if (activeStorageProviderRef.current === 'local-folder') {
+        const normalizedSnap = buildSnapshotFromState({
+          ...(nextWorkspace ? { workspace: nextWorkspace } : {}),
+          companies: nextCompanies,
+          contacts: nextContacts,
+          deals: nextDeals,
+          activities: nextActivities,
+          campaigns: nextCampaigns,
+          quotes: nextQuotes,
+          automations: nextAutomations,
+          bookingLinks: nextBookingLinks,
+          teamMembers: nextTeamMembers,
+          outboundWebhooks: nextOutboundWebhooks,
+          auditLogs: nextAuditLogs,
+          teamSettings: nextTeamSettings,
+          teamNotifications: nextTeamNotifications,
+          teamActivity: nextTeamActivity,
+          crmHistoryEvents: nextCrmHistory,
+        });
+        const fp = getSnapshotFingerprint(normalizedSnap);
+        remoteAppliedFingerprintsRef.current.add(fp);
+        if (remoteAppliedFingerprintsRef.current.size > 20) {
+          const first = remoteAppliedFingerprintsRef.current.values().next().value;
+          if (first) remoteAppliedFingerprintsRef.current.delete(first);
+        }
+        baselineSnapshotRef.current = { workspaceKey, fingerprint: fp };
       }
-      baselineSnapshotRef.current = { workspaceKey, fingerprint: fp };
 
       setCompanies(nextCompanies);
       setContacts(nextContacts);
@@ -11031,7 +11065,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       openConflicts: [],
       restoreError: null,
       pendingMemoryDraftsCount: 0,
+      hasCompletedInitialRestore: false,
     });
+    modulePageCursorsRef.current = {};
     setPendingSyncCount(0);
     setHasByosUnsyncedChanges(false);
 
@@ -16086,6 +16122,15 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     [companies, contacts, deals, activities, quotes, accessContext, workspace?.staffVisibilityMode]
   );
 
+  const isRestoringInitialSync = Boolean(
+    !isDemoMode &&
+      user &&
+      syncUiState.postgresAvailable &&
+      !syncUiState.restoreError &&
+      (syncUiState.detailedState === 'restoring' ||
+        syncUiState.hasCompletedInitialRestore === false)
+  );
+
   return {
     user: authUser,
     isCloudSynced: Boolean(user),
@@ -16093,7 +16138,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     authReady,
     authError,
     oauthRedirectCompleted,
-    loadingData: loadingData || seeding || hydrating,
+    loadingData: loadingData || seeding || hydrating || isRestoringInitialSync,
     workspace,
     activeWorkspaceId,
     pendingInviteCode,

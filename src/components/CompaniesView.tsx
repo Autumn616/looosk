@@ -44,6 +44,9 @@ interface CompaniesViewProps {
   onNewCompany: () => void;
   canCreateCompanies?: boolean;
   canExportReports?: boolean;
+  isHydrating?: boolean;
+  hydrationError?: string | null;
+  onRetryHydration?: () => void;
 }
 
 export const CompaniesView: React.FC<CompaniesViewProps> = ({
@@ -60,6 +63,9 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
   onNewCompany,
   canCreateCompanies = true,
   canExportReports = true,
+  isHydrating = false,
+  hydrationError = null,
+  onRetryHydration,
 }) => {
   usePerformanceMonitor('CompaniesView');
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -112,13 +118,6 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
     });
     return Array.from(set).sort();
   }, [teamMembers, companies]);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedQuery(searchQuery);
-    }, 150);
-    return () => window.clearTimeout(timer);
-  }, [searchQuery]);
 
   const inlineEditCommittedRef = useRef<string | null>(null);
 
@@ -541,21 +540,46 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
             </tr>
           }
           emptyState={
-            <>
-              <p className="text-sm font-medium text-slate-900 dark:text-slate-100">No companies found</p>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Create an account record or import a CSV to group contacts and deals.
-              </p>
-              <button
-                type="button"
-                disabled={!canCreateCompanies}
-                title={!canCreateCompanies ? 'Permission required: Create Companies' : undefined}
-                onClick={() => canCreateCompanies && onNewCompany()}
-                className="studio-press mt-3 px-4 py-2 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                Add Company
-              </button>
-            </>
+            isHydrating && companies.length === 0 ? (
+              <div data-testid="companies-loading-state" className="space-y-2 py-4 max-w-sm mx-auto">
+                <div className="h-4 w-44 mx-auto rounded bg-slate-200 dark:bg-slate-800 animate-pulse" />
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Restoring companies from database &amp; cloud storage...
+                </p>
+              </div>
+            ) : hydrationError && companies.length === 0 ? (
+              <div data-testid="companies-error-state" className="space-y-2 py-2">
+                <p className="text-sm font-medium text-rose-700 dark:text-rose-300">
+                  Unable to load companies
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">{hydrationError}</p>
+                {onRetryHydration && (
+                  <button
+                    type="button"
+                    onClick={onRetryHydration}
+                    className="mt-2 px-3.5 py-1.5 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded-lg cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                <p className="text-sm font-medium text-slate-900 dark:text-slate-100">No companies found</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Create an account record or import a CSV to group contacts and deals.
+                </p>
+                <button
+                  type="button"
+                  disabled={!canCreateCompanies}
+                  title={!canCreateCompanies ? 'Permission required: Create Companies' : undefined}
+                  onClick={() => canCreateCompanies && onNewCompany()}
+                  className="studio-press mt-3 px-4 py-2 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  Add Company
+                </button>
+              </>
+            )
           }
           renderRow={(c) => (
             <tr

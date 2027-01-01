@@ -11,6 +11,9 @@ interface ActivitiesViewProps {
   actions: CrmActions;
   onSelectRecord: (record: SelectedRecord) => void;
   onNewActivity: () => void;
+  isHydrating?: boolean;
+  hydrationError?: string | null;
+  onRetryHydration?: () => void;
 }
 
 type ActivityTab = 'Open' | 'Overdue' | 'Completed' | 'All';
@@ -20,6 +23,9 @@ export const ActivitiesView: React.FC<ActivitiesViewProps> = ({
   actions,
   onSelectRecord,
   onNewActivity,
+  isHydrating = false,
+  hydrationError = null,
+  onRetryHydration,
 }) => {
   const [tab, setTab] = useState<ActivityTab>('Open');
   const [typeFilter, setTypeFilter] = useState<'All' | ActivityType>('All');
@@ -138,19 +144,44 @@ export const ActivitiesView: React.FC<ActivitiesViewProps> = ({
 
       <div className="studio-card divide-y divide-[rgba(15,23,42,0.06)] dark:divide-slate-800 overflow-hidden">
         {filtered.length === 0 ? (
-          <div className="py-12 text-center">
-            <p className="text-sm font-medium text-[#0F172A] dark:text-slate-100">No activities in this view</p>
-            <p className="text-xs text-[#64748B] dark:text-slate-400 mt-1">
-              Log a call, meeting note, or follow-up task to track outreach.
-            </p>
-            <button
-              type="button"
-              onClick={onNewActivity}
-              className="studio-press mt-3 px-4 py-2 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg cursor-pointer"
-            >
-              Log Activity
-            </button>
-          </div>
+          isHydrating && activities.length === 0 ? (
+            <div data-testid="activities-loading-state" className="py-12 text-center space-y-2 max-w-sm mx-auto">
+              <div className="h-4 w-44 mx-auto rounded bg-slate-200 dark:bg-slate-800 animate-pulse" />
+              <p className="text-xs text-[#64748B] dark:text-slate-400">
+                Restoring activities from database &amp; cloud storage...
+              </p>
+            </div>
+          ) : hydrationError && activities.length === 0 ? (
+            <div data-testid="activities-error-state" className="py-12 text-center space-y-2">
+              <p className="text-sm font-medium text-rose-700 dark:text-rose-300">
+                Unable to load activities
+              </p>
+              <p className="text-xs text-[#64748B] dark:text-slate-400">{hydrationError}</p>
+              {onRetryHydration && (
+                <button
+                  type="button"
+                  onClick={onRetryHydration}
+                  className="mt-2 px-3.5 py-1.5 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded-lg cursor-pointer"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="py-12 text-center">
+              <p className="text-sm font-medium text-[#0F172A] dark:text-slate-100">No activities in this view</p>
+              <p className="text-xs text-[#64748B] dark:text-slate-400 mt-1">
+                Log a call, meeting note, or follow-up task to track outreach.
+              </p>
+              <button
+                type="button"
+                onClick={onNewActivity}
+                className="studio-press mt-3 px-4 py-2 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg cursor-pointer"
+              >
+                Log Activity
+              </button>
+            </div>
+          )
         ) : (
           visibleActivities.map((act) => {
             const overdue = act.status === 'Open' && isOverdue(act.dueDate);

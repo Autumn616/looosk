@@ -1564,18 +1564,17 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
         manifest?.watermarkSeq ?? 0,
         state.lastVerifiedSeqWatermark
       );
-      const pendingOperations = await options.syncHub.listOperationsSince(
-        params.workspaceId,
-        0,
-        2000
-      );
-      const pendingRecords = await options.syncHub.listRecordsSince(
-        params.workspaceId,
-        0
-      );
+      const baseSnap = verifiedDoc?.snapshot ?? legacySnapshot;
+      const pendingOpsAfter = baseSnap ? Math.max(0, watermarkFloor - 1) : 0;
+      const [pendingOperations, pendingRecords] = await Promise.all([
+        options.syncHub.listOperationsSince(params.workspaceId, pendingOpsAfter, 2000),
+        options.syncHub.listRecordsSince(
+          params.workspaceId,
+          baseSnap && watermarkFloor > 0 ? Math.max(0, watermarkFloor - 1) : 0
+        ),
+      ]);
 
       const nowIso = new Date(nowMs()).toISOString();
-      const baseSnap = verifiedDoc?.snapshot ?? legacySnapshot;
       const merged = applySyncRecordsOntoSnapshot({
         workspaceId: params.workspaceId,
         baselineSnapshot: baseSnap,

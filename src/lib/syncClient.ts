@@ -686,6 +686,7 @@ export class WorkspaceSyncController {
       driveNextRetryAt: this.driveNextRetryAt,
       driveLastError: this.driveLastError,
       parquetCodec: this.parquetCodec,
+      hasCompletedInitialRestore: this.hasCompletedInitialRestore,
     });
   }
 
@@ -1754,6 +1755,17 @@ export class WorkspaceSyncController {
         if (lastAcceptedSeqNo > 0) {
           qs.set('localLastSeqNo', String(lastAcceptedSeqNo));
         }
+      } else if (
+        this.inMemorySnapshot !== null &&
+        (this.lastAcceptedSeqNo > 0 || this.lastSeenSeqNo > 0 || this.lastVerifiedSeqWatermark > 0)
+      ) {
+        if (this.lastVerifiedSeqWatermark > 0) {
+          qs.set('localVerifiedWatermark', String(this.lastVerifiedSeqWatermark));
+        }
+        const effectiveLastSeq = Math.max(this.lastAcceptedSeqNo, this.lastSeenSeqNo);
+        if (effectiveLastSeq > 0) {
+          qs.set('localLastSeqNo', String(effectiveLastSeq));
+        }
       }
 
       const queryString = qs.toString();
@@ -1853,7 +1865,28 @@ export class WorkspaceSyncController {
 
           this.recordRevisions = mergedRevs;
           let restoredSnapshot =
-            data.snapshot ?? createEmptyWorkspaceSnapshot(this.opts.workspaceId);
+            data.snapshot ??
+            (data.mode === 'incremental_delta' && previousSnapshot
+              ? previousSnapshot
+              : createEmptyWorkspaceSnapshot(this.opts.workspaceId));
+          if (
+            data.mode === 'incremental_delta' &&
+            !data.snapshot &&
+            Array.isArray(data.pendingOperations) &&
+            data.pendingOperations.length > 0
+          ) {
+            for (const op of data.pendingOperations) {
+              this.lastSeenSeqNo = Math.max(this.lastSeenSeqNo, op.seqNo);
+              restoredSnapshot = applyConfirmedRecordToSnapshot(restoredSnapshot, {
+                workspaceId: this.opts.workspaceId,
+                module: op.module,
+                recordId: op.recordId,
+                opType: op.opType,
+                data: op.payload,
+                isDeleted: op.opType === 'delete',
+              });
+            }
+          }
           for (const newer of preservedNewerRecords) {
             restoredSnapshot = applyConfirmedRecordToSnapshot(restoredSnapshot, {
               workspaceId: this.opts.workspaceId,
@@ -1872,6 +1905,7 @@ export class WorkspaceSyncController {
             void this.coordinator.recheckConnection();
           }
         } else if (data.mode === 'full_reconcile' && data.snapshot) {
+          this.hasCompletedInitialRestore = true;
           await this.opts.sqliteStore.seedBaselineSnapshot(this.opts.workspaceKey, data.snapshot, {
             lastAcceptedSeqNo: data.state.lastAcceptedSeqNo,
             lastVerifiedWatermark:
@@ -1886,6 +1920,7 @@ export class WorkspaceSyncController {
             this.opts.onRemoteStateApplied(mergedLocal);
           }
         } else if (Array.isArray(data.pendingOperations) && data.pendingOperations.length > 0) {
+          this.hasCompletedInitialRestore = true;
           let appliedAny = false;
           for (const op of data.pendingOperations) {
             this.lastSeenSeqNo = Math.max(this.lastSeenSeqNo, op.seqNo);
@@ -1908,6 +1943,8 @@ export class WorkspaceSyncController {
               this.opts.onRemoteStateApplied(updatedLocal);
             }
           }
+        } else {
+          this.hasCompletedInitialRestore = true;
         }
       }
     } catch (err) {
@@ -2038,6 +2075,94 @@ export class WorkspaceSyncController {
       }
     } catch {
       // Leave state unchanged on transient network failure
+    }
+  }
+
+  async fetchModuleRecordsPage(params: {
+    module: string;
+    afterSeq?: number;
+    limit?: number;
+  }): Promise<{
+    ok: boolean;
+    records: Array<{
+      module: string;
+      recordId: string;
+      currentRevision: number;
+      lastSeqNo?: number;
+      isDeleted?: boolean;
+      data: Record<string, unknown>;
+    }>;
+    nextAfterSeq: number;
+    hasMore: boolean;
+  }> {
+    if (this.destroyed || this.syncPausedForPermanentError) {
+      return { ok: false, records: [], nextAfterSeq: params.afterSeq ?? 0, hasMore: false };
+    }
+    try {
+      const headers = await this.opts.getAuthHeaders();
+      if (!headers.Authorization) {
+        return { ok: false, records: [], nextAfterSeq: params.afterSeq ?? 0, hasMore: false };
+      }
+      const qs = new URLSearchParams({
+        module: params.module,
+        afterSeq: String(Math.max(0, Math.floor(params.afterSeq ?? 0))),
+        limit: String(Math.max(1, Math.min(500, Math.floor(params.limit ?? 200)))),
+      });
+      const resp = await this.fetchImpl(
+        `/api/workspaces/${encodeURIComponent(this.opts.workspaceId)}/sync/records?${qs.toString()}`,
+        { headers }
+      );
+      if (!resp.ok) {
+        return { ok: false, records: [], nextAfterSeq: params.afterSeq ?? 0, hasMore: false };
+      }
+      const body = (await resp.json()) as {
+        ok?: boolean;
+        records?: Array<{
+          module: string;
+          recordId: string;
+          currentRevision: number;
+          lastSeqNo?: number;
+          isDeleted?: boolean;
+          data: Record<string, unknown>;
+        }>;
+        nextAfterSeq?: number;
+        hasMore?: boolean;
+      };
+      const records = Array.isArray(body.records) ? body.records : [];
+      if (records.length > 0 && !this.destroyed) {
+        let updatedSnapshot = this.inMemorySnapshot;
+        let mergedAny = false;
+        for (const rec of records) {
+          if (!rec?.recordId || !rec?.data || typeof rec.data !== 'object') continue;
+          const key = recordRevisionKey(rec.module || params.module, rec.recordId);
+          const existingRev = this.recordRevisions.get(key) ?? 0;
+          const rev = Number(rec.currentRevision || 0);
+          if (rev >= existingRev) {
+            this.recordRevisions.set(key, rev);
+            updatedSnapshot = applyConfirmedRecordToSnapshot(updatedSnapshot, {
+              workspaceId: this.opts.workspaceId,
+              module: rec.module || params.module,
+              recordId: rec.recordId,
+              opType: rec.isDeleted ? 'delete' : 'update',
+              data: rec.data,
+              isDeleted: Boolean(rec.isDeleted),
+            });
+            mergedAny = true;
+          }
+        }
+        if (mergedAny && updatedSnapshot) {
+          this.inMemorySnapshot = updatedSnapshot;
+          this.opts.onRemoteStateApplied(updatedSnapshot);
+        }
+      }
+      return {
+        ok: Boolean(body.ok ?? true),
+        records,
+        nextAfterSeq: Number(body.nextAfterSeq ?? params.afterSeq ?? 0),
+        hasMore: Boolean(body.hasMore),
+      };
+    } catch {
+      return { ok: false, records: [], nextAfterSeq: params.afterSeq ?? 0, hasMore: false };
     }
   }
 

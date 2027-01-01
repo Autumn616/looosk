@@ -207,14 +207,14 @@ afterEach(async () => {
   }
 });
 
-async function setup() {
+async function setup(opts?: { idleCacheReleaseMs?: number; autoCacheEvictionEnabled?: boolean }) {
   let clockMs = Date.parse('2026-12-31T10:00:00.000Z');
   const db = new PGlite();
   const executor = createPgliteExecutor(db);
   executors.push(executor);
   await runPostgresSyncMigrations(executor);
   const repository = new WorkspaceDriveRepository(executor);
-  const syncHub = createPostgresSyncHub(executor);
+  const syncHub = createPostgresSyncHub(executor, { nowMs: () => clockMs });
   const fsStore = createInMemoryDriveIdentityFirestore();
   const identityRegistry = createDriveIdentityRegistry(() => fsStore);
   const drive = createMockDrive();
@@ -231,7 +231,8 @@ async function setup() {
     getAccessToken: async () => ({ accessToken: 'tok_bg', email: 'admin@company.test' }),
     fetchImpl: drive.fetchImpl,
     nowMs: () => clockMs,
-    autoCacheEvictionEnabled: true,
+    idleCacheReleaseMs: opts?.idleCacheReleaseMs,
+    autoCacheEvictionEnabled: opts?.autoCacheEvictionEnabled ?? true,
   });
   return {
     executor,
@@ -244,6 +245,7 @@ async function setup() {
     advanceClockMs: (ms: number) => {
       clockMs += ms;
     },
+    getClockMs: () => clockMs,
     getClockIso: () => new Date(clockMs).toISOString(),
   };
 }
@@ -344,14 +346,29 @@ describe('Background-Only Automatic Google Drive Persistence & 4-Hour Idle Polic
       clientCreatedAt: h.getClockIso(),
     });
 
-    // Background scheduler runs automatically (NO manual sync endpoint invoked)
+    // Immediately after writes (t = 0 and t = 239m), automatic background scheduler MUST wait for 240m of inactivity
+    const tooEarly0 = await h.engine.runPendingSyncCycle();
+    expect(tooEarly0).toHaveLength(0);
+    h.advanceClockMs(239 * 60_000);
+    const tooEarly239 = await h.engine.runPendingSyncCycle();
+    expect(tooEarly239).toHaveLength(0);
+
+    // Advance past 240m of inactivity -> automatic background sync runs cleanly (and releases cache because autoCacheEvictionEnabled=true)
+    h.advanceClockMs(2 * 60_000);
     const results1 = await h.engine.runPendingSyncCycle();
     expect(results1).toHaveLength(1);
     expect(results1[0].failedCollections).toEqual([]);
     expect(results1[0].synced).toBe(true);
     expect(results1[0].syncedOpsCount).toBe(5);
 
-    // Trash Admin's Contacts folder to prove automatic background folder repair on next mutation
+    // Rehydrate workspace so we can test next mutation + folder repair
+    await h.engine.ensureWorkspaceHydratedFromDrive({
+      workspaceId: wsId,
+      actorUid: adminUid,
+      actorRole: 'company_admin',
+    });
+
+    // Trash Admin's Contacts folder to prove automatic background folder repair on next mutation after 4h inactivity
     const contactsCol = await h.repository.getCollectionSync(wsId, adminUid, 'contacts');
     expect(contactsCol?.collectionFolderId).toBeTruthy();
     const oldContactsFolderId = contactsCol!.collectionFolderId!;
@@ -371,31 +388,18 @@ describe('Background-Only Automatic Google Drive Persistence & 4-Hour Idle Polic
       clientCreatedAt: h.getClockIso(),
     });
 
+    // At +3h59m after new write: NOT yet eligible for automatic background persistence
+    h.advanceClockMs((4 * 60 - 1) * 60_000);
+    expect(await h.engine.runPendingSyncCycle()).toHaveLength(0);
+
+    // At +4h01m after new write: automatic background persistence repairs folder AND verifies snapshot before cache release
+    h.advanceClockMs(2 * 60_000);
     const results2 = await h.engine.runPendingSyncCycle();
     expect(results2[0].failedCollections).toEqual([]);
     expect(results2[0].synced).toBe(true);
     const repairedContactsCol = await h.repository.getCollectionSync(wsId, adminUid, 'contacts');
     expect(repairedContactsCol?.collectionFolderId).toBeTruthy();
     expect(repairedContactsCol?.collectionFolderId).not.toBe(oldContactsFolderId);
-
-    // Backdate last_accepted_change_at to simulate 3h59m elapsed -> MUST NOT release cache
-    await h.executor.query(
-      `UPDATE sync_workspace_state SET last_accepted_change_at = $2::timestamptz WHERE workspace_id = $1`,
-      [wsId, new Date(Date.parse(h.getClockIso()) - (4 * 60 - 1) * 60_000).toISOString()]
-    );
-    await h.engine.runPendingSyncCycle();
-    const before4h = await h.executor.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM sync_records WHERE workspace_id = $1`,
-      [wsId]
-    );
-    expect(Number(before4h.rows[0].cnt)).toBeGreaterThan(0);
-
-    // Backdate to 4h01m elapsed -> MUST release ONLY verified synced PG cache rows
-    await h.executor.query(
-      `UPDATE sync_workspace_state SET last_accepted_change_at = $2::timestamptz WHERE workspace_id = $1`,
-      [wsId, new Date(Date.parse(h.getClockIso()) - (4 * 60 + 1) * 60_000).toISOString()]
-    );
-    await h.engine.runPendingSyncCycle();
 
     const after4hOps = await h.executor.query<{ cnt: number }>(
       `SELECT COUNT(*)::int AS cnt FROM sync_operations WHERE workspace_id = $1`,
@@ -492,7 +496,7 @@ describe('Background-Only Automatic Google Drive Persistence & 4-Hour Idle Polic
       executors.push(executor);
       await runPostgresSyncMigrations(executor);
       const repository = new WorkspaceDriveRepository(executor);
-      const syncHub = createPostgresSyncHub(executor);
+      const syncHub = createPostgresSyncHub(executor, { nowMs: () => clockMs });
       const fsStore = createInMemoryDriveIdentityFirestore();
       const identityRegistry = createDriveIdentityRegistry(() => fsStore);
       const drive = createMockDrive();
@@ -532,11 +536,11 @@ describe('Background-Only Automatic Google Drive Persistence & 4-Hour Idle Polic
         payload: { id: 'ct_flag_off', firstName: 'Safe', lastName: 'Flag', ownerUid: adminUid },
         clientCreatedAt: new Date(clockMs).toISOString(),
       });
-      await defaultEngine.runPendingSyncCycle();
-
-      // Advance well past 4 hours idle and run background cycle again
+      // Advance well past 4 hours idle and run background cycle -> persists to Drive cleanly while keeping PG cache intact (flag OFF)
       clockMs += 6 * 60 * 60_000;
-      await defaultEngine.runPendingSyncCycle();
+      const syncedCycles = await defaultEngine.runPendingSyncCycle();
+      expect(syncedCycles).toHaveLength(1);
+      expect(syncedCycles[0].synced).toBe(true);
 
       const kept = await executor.query<{ cnt: number }>(
         `SELECT COUNT(*)::int AS cnt FROM sync_records WHERE workspace_id = $1`,
@@ -571,7 +575,7 @@ describe('Background-Only Automatic Google Drive Persistence & 4-Hour Idle Polic
       payload: { id: 'ct_benign_1', firstName: 'Grace', lastName: 'Hopper', ownerUid: adminUid },
       clientCreatedAt: h.getClockIso(),
     });
-    await h.engine.runPendingSyncCycle();
+    await h.engine.syncWorkspaceNow({ workspaceId: wsId, force: true });
 
     // Simulate race where listWorkspacesEligibleForCacheRelease selects wsId,
     // then restoration cooldown makes releaseInactiveSyncedCache skip benignly.
@@ -624,5 +628,92 @@ describe('Background-Only Automatic Google Drive Persistence & 4-Hour Idle Polic
       [wsId]
     );
     expect(Number(kept.rows[0].cnt)).toBe(1);
+  });
+
+  it('resets the 4-hour inactivity clock on intermediate CRM activity, survives restarts, and allows immediate manual Sync Now', async () => {
+    const h = await setup({ autoCacheEvictionEnabled: false });
+    const wsId = 'ws_idle_reset';
+    const adminUid = 'uid_admin_idle';
+
+    await h.provisioner.provisionWorkspaceRootAndAdmin({
+      workspaceId: wsId,
+      adminUid,
+      googleAccountId: 'admin@company.test',
+      accessToken: 'tok_bg',
+    });
+
+    // t = 0: write #1 saved immediately in PG
+    await h.syncHub.commitOperation({
+      workspaceId: wsId,
+      operationId: 'op_idle_1',
+      idempotencyKey: 'op_idle_1',
+      actorUid: adminUid,
+      actorName: 'Admin',
+      module: 'contacts',
+      recordId: 'ct_idle_1',
+      opType: 'create',
+      baseRevision: 0,
+      payload: { id: 'ct_idle_1', firstName: 'First', lastName: 'Lead', ownerUid: adminUid },
+      clientCreatedAt: h.getClockIso(),
+    });
+    expect(await h.engine.runPendingSyncCycle()).toHaveLength(0);
+
+    // t = 230m: write #2 resets the 4h inactivity countdown!
+    h.advanceClockMs(230 * 60_000);
+    await h.syncHub.commitOperation({
+      workspaceId: wsId,
+      operationId: 'op_idle_2',
+      idempotencyKey: 'op_idle_2',
+      actorUid: adminUid,
+      actorName: 'Admin',
+      module: 'contacts',
+      recordId: 'ct_idle_2',
+      opType: 'create',
+      baseRevision: 0,
+      payload: { id: 'ct_idle_2', firstName: 'Second', lastName: 'Lead', ownerUid: adminUid },
+      clientCreatedAt: h.getClockIso(),
+    });
+
+    // t = 245m (245m after write #1, but only 15m after write #2) -> MUST NOT sync yet
+    h.advanceClockMs(15 * 60_000);
+    expect(await h.engine.runPendingSyncCycle()).toHaveLength(0);
+
+    // Simulate process restart: new Stage 2 engine instance reading surviving PG state
+    const restartedEngine = createStage2DriveSyncEngine({
+      executor: h.executor,
+      repository: h.repository,
+      syncHub: h.syncHub,
+      identityRegistry: h.identityRegistry,
+      getAccessToken: async () => ({ accessToken: 'tok_bg', email: 'admin@company.test' }),
+      fetchImpl: h.drive.fetchImpl,
+      nowMs: () => h.getClockMs(),
+      autoCacheEvictionEnabled: false,
+    });
+    expect(await restartedEngine.runPendingSyncCycle()).toHaveLength(0);
+
+    // Advance 226m (now 241m after write #2) -> automatic persistence runs across both ops!
+    h.advanceClockMs(226 * 60_000);
+    const synced = await restartedEngine.runPendingSyncCycle();
+    expect(synced).toHaveLength(1);
+    expect(synced[0].synced).toBe(true);
+    expect(synced[0].syncedOpsCount).toBe(2);
+
+    // Manual Sync Now (force: true) works immediately at t = 0 even right after a mutation
+    await h.syncHub.commitOperation({
+      workspaceId: wsId,
+      operationId: 'op_manual_now',
+      idempotencyKey: 'op_manual_now',
+      actorUid: adminUid,
+      actorName: 'Admin',
+      module: 'contacts',
+      recordId: 'ct_manual_now',
+      opType: 'create',
+      baseRevision: 0,
+      payload: { id: 'ct_manual_now', firstName: 'Manual', lastName: 'Override', ownerUid: adminUid },
+      clientCreatedAt: h.getClockIso(),
+    });
+    const manualRes = await restartedEngine.syncWorkspaceNow({ workspaceId: wsId, force: true });
+    expect(manualRes.synced).toBe(true);
+    expect(manualRes.syncedOpsCount).toBe(1);
   });
 });

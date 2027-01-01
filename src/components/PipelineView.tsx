@@ -49,6 +49,9 @@ interface PipelineViewProps {
   isCompanyAdmin?: boolean;
   canManageDeals?: boolean;
   canManageSalesPipeline?: boolean;
+  isHydrating?: boolean;
+  hydrationError?: string | null;
+  onRetryHydration?: () => void;
 }
 
 export const PipelineView: React.FC<PipelineViewProps> = ({
@@ -65,6 +68,9 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
   isCompanyAdmin = false,
   canManageDeals = true,
   canManageSalesPipeline = true,
+  isHydrating = false,
+  hydrationError = null,
+  onRetryHydration,
 }) => {
   const [activePipelineId, setActivePipelineId] = useState<string>(
     pipelines[0]?.id || 'pipe_sales'
@@ -698,9 +704,18 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
 
                   <div className="space-y-2 flex-1">
                     {stageDeals.length === 0 ? (
-                      <div className="py-8 text-center text-xs text-light-on-surface-variant/60 dark:text-dark-on-surface-variant/60 font-body">
-                        Drop deal here
-                      </div>
+                      isHydrating && deals.length === 0 ? (
+                        <div data-testid="pipeline-loading-state" className="py-8 text-center space-y-2">
+                          <div className="h-3.5 w-24 mx-auto rounded bg-slate-200 dark:bg-slate-800 animate-pulse" />
+                          <p className="text-[11px] text-light-on-surface-variant/70 dark:text-dark-on-surface-variant/70">
+                            Restoring deals...
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="py-8 text-center text-xs text-light-on-surface-variant/60 dark:text-dark-on-surface-variant/60 font-body">
+                          Drop deal here
+                        </div>
+                      )
                     ) : (
                       <>
                         {stageDeals.slice(0, laneLimits[stageMeta.id] || 40).map((deal) => {
@@ -841,6 +856,9 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
             isCompanyAdmin={isCompanyAdmin}
             canManageDeals={canManageDeals}
             onRequestReopenDeal={(d) => canManageDeals && setPendingReopenDeal(d)}
+            isHydrating={isHydrating}
+            hydrationError={hydrationError}
+            onRetryHydration={onRetryHydration}
           />
         </Suspense>
       )}
